@@ -1,0 +1,8 @@
+.DS_Store
+WristDemo.xcodeproj/
+Phone/Info.plist
+Watch/Info.plist
+build/
+dist/
+__pycache__/
+*.xcuserstate
