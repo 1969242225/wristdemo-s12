@@ -76,8 +76,22 @@ private struct ShortcutView: View {
     }
 }
 
-private struct ShortcutWidget: Widget {
-    let shortcut: Shortcut
+private protocol ShortcutMode {
+    static var shortcut: Shortcut { get }
+}
+private enum ChatMode: ShortcutMode {
+    static let shortcut = Shortcut.chat
+}
+private enum DictateMode: ShortcutMode {
+    static let shortcut = Shortcut.dictate
+}
+private enum VoiceMode: ShortcutMode {
+    static let shortcut = Shortcut.voice
+}
+
+private struct ShortcutWidget<Mode: ShortcutMode>: Widget {
+    init() {}
+    private var shortcut: Shortcut { Mode.shortcut }
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: "WristAI.\(shortcut.rawValue)", provider: ShortcutProvider()) { _ in
             ShortcutView(shortcut: shortcut)
@@ -91,8 +105,8 @@ private struct ShortcutWidget: Widget {
 @main
 struct WristAIWidgets: WidgetBundle {
     var body: some Widget {
-        ShortcutWidget(shortcut: .chat)
-        ShortcutWidget(shortcut: .dictate)
-        ShortcutWidget(shortcut: .voice)
+        ShortcutWidget<ChatMode>()
+        ShortcutWidget<DictateMode>()
+        ShortcutWidget<VoiceMode>()
     }
 }
