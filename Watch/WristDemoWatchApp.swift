@@ -42,13 +42,13 @@ final class ChatStore: ObservableObject {
                 try historyFile.replace(with: saved)
                 UserDefaults.standard.removeObject(forKey: historyKey)
             }
-        } catch { error = "本地历史读取失败；原历史文件未被覆盖。" }
+        } catch { self.error = "本地历史读取失败；原历史文件未被覆盖。" }
     }
 
     private func persist() {
         guard let turn = turns.last else { return }
         do { try historyFile.append(turn) }
-        catch { error = "本地历史写入失败；本次对话仍可使用。" }
+        catch { self.error = "本地历史写入失败；本次对话仍可使用。" }
     }
     func clear() {
         stopSpeech()
@@ -59,7 +59,7 @@ final class ChatStore: ObservableObject {
         error = ""
         UserDefaults.standard.removeObject(forKey: historyKey)
         do { try historyFile.clear() }
-        catch { error = "本地历史清除失败。" }
+        catch { self.error = "本地历史清除失败。" }
     }
     func restore(_ backup: HistoryBackup) throws {
         // Write first; existing history remains untouched if the write fails.
