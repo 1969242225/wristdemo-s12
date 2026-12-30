@@ -1,0 +1,47 @@
+name: Build iPhone + Apple Watch IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # Do not use an xlarge runner or private-repository paid minutes.
+    # The workflow is intentionally limited to public source-only demo repos.
+    if: github.event.repository.private == false
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install XcodeGen
+        run: |
+          if ! command -v xcodegen >/dev/null; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+      - name: Check IPA validator
+        run: python3 -m unittest discover -s tests -v
+      - name: Test RelayCore with mock data
+        run: |
+          swiftc -swift-version 5 Shared/RelayCore.swift Shared/AgentCore.swift Shared/HistoryBackup.swift tests/swift/RelayCoreTests.swift -o /tmp/wrist-relay-tests
+          /tmp/wrist-relay-tests
+      - name: Build and validate device IPA
+        run: bash scripts/build_ipa.sh
+      - name: Upload IPA and checksum
+        uses: actions/upload-artifact@v4
+        with:
+          name: WristDemo-unsigned
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build/xcodebuild.log
+          if-no-files-found: ignore
+          retention-days: 7

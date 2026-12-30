@@ -41,6 +41,17 @@ private enum Shortcut: String {
     var destination: URL { URL(string: "wristai://\(rawValue)")! }
 }
 
+private struct WidgetOrbit: View {
+    let shortcut: Shortcut
+    var body: some View {
+        ZStack {
+            Circle().strokeBorder(lineWidth: 1).opacity(0.55)
+            Circle().strokeBorder(lineWidth: 1.5).padding(4)
+            Image(systemName: shortcut.symbol).font(.system(size: 14, weight: .medium))
+        }.widgetAccentable().accessibilityHidden(true)
+    }
+}
+
 private struct ShortcutView: View {
     @Environment(\.widgetFamily) var family
     let shortcut: Shortcut
@@ -52,7 +63,7 @@ private struct ShortcutView: View {
                 Label(shortcut.title, systemImage: shortcut.symbol)
             case .accessoryRectangular:
                 HStack(spacing: 6) {
-                    Image(systemName: shortcut.symbol).font(.title3)
+                    WidgetOrbit(shortcut: shortcut).frame(width: 29,height: 29)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(shortcut.title).font(.headline)
                         Text(shortcut.subtitle).font(.caption2)
@@ -60,13 +71,12 @@ private struct ShortcutView: View {
                     Spacer(minLength: 0)
                 }
             case .accessoryCorner:
-                Image(systemName: shortcut.symbol)
-                    .font(.title2)
+                WidgetOrbit(shortcut: shortcut).frame(width: 34,height: 34)
                     .widgetLabel { Text(shortcut.title) }
             default:
                 ZStack {
                     AccessoryWidgetBackground()
-                    Image(systemName: shortcut.symbol).font(.title2).widgetAccentable()
+                    WidgetOrbit(shortcut: shortcut).padding(5)
                 }
             }
         }

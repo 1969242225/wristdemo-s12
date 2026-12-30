@@ -15,8 +15,11 @@ struct WristDemoWatchApp: App {
 final class ChatStore: ObservableObject {
     @Published private(set) var turns: [ChatTurn] = []
     @Published private(set) var busy = false
+    @Published private(set) var agentMutationBusy = false
     @Published var error = ""
     @Published var proposal: ReminderProposal?
+    @Published var agentProposal: AgentTaskProposal?
+    private var pendingAgent: AgentClient?
     @Published private(set) var liveText = ""
     var autoRead = false
     private var task: Task<Void, Never>?
@@ -51,11 +54,14 @@ final class ChatStore: ObservableObject {
         catch { self.error = "本地历史写入失败；本次对话仍可使用。" }
     }
     func clear() {
+        guard !agentMutationBusy else { error = "请等待云端任务创建结束。"; return }
         stopSpeech()
         stop()
         turns = []
         liveText = ""
         proposal = nil
+        agentProposal = nil
+        pendingAgent = nil
         error = ""
         UserDefaults.standard.removeObject(forKey: historyKey)
         do { try historyFile.clear() }
@@ -69,11 +75,14 @@ final class ChatStore: ObservableObject {
         turns = backup.turns
         liveText = ""
         proposal = nil
+        agentProposal = nil
+        pendingAgent = nil
         error = ""
         UserDefaults.standard.removeObject(forKey: historyKey)
     }
 
     func stop() {
+        guard !agentMutationBusy else { error = "云端任务正在提交，请稍后检查任务列表。"; return }
         generation = UUID()
         task?.cancel()
         task = nil
@@ -93,17 +102,20 @@ final class ChatStore: ObservableObject {
     private func run(settings: DeviceSettings) {
         let config = settings.config
         let key = settings.key
+        let agent = settings.agentConfig.useTools ? settings.agentClient : nil
         do { try config.validate(key: key) } catch { self.error = error.localizedDescription; return }
         let snapshot = turns
         liveText = ""
         error = ""
         proposal = nil
+        agentProposal = nil
+        pendingAgent = nil
         busy = true
         let token = UUID()
         generation = token
         task = Task {
             do {
-                let reply = try await RelayClient().respond(config: config, key: key, turns: snapshot) { [weak self] text in
+                let reply = try await RelayClient().respond(config: config, key: key, turns: snapshot, agent: agent) { [weak self] text in
                     await MainActor.run {
                         guard let self, self.generation == token, !Task.isCancelled else { return }
                         self.liveText = text
@@ -113,6 +125,8 @@ final class ChatStore: ObservableObject {
                 liveText = ""
                 turns.append(ChatTurn(role: "assistant", text: reply.text))
                 proposal = reply.reminder
+                agentProposal = reply.agentTask
+                pendingAgent = reply.agentTask == nil ? nil : agent
                 persist()
                 WKInterfaceDevice.current().play(.success)
                 if autoRead { speak(reply.text) }
@@ -134,6 +148,22 @@ final class ChatStore: ObservableObject {
             if generation == token { busy = false; task = nil }
         }
     }
+    func confirmAgentTask(_ proposal: AgentTaskProposal, settings: DeviceSettings) async {
+        guard !busy, agentProposal?.id == proposal.id, let client = pendingAgent,
+              client.config == settings.agentConfig, client.token == settings.agentToken else {
+            error = "服务端连接已经变更，请重新提出任务。"; return
+        }
+        agentProposal = nil; pendingAgent = nil; busy = true; agentMutationBusy = true
+        defer { busy = false; agentMutationBusy = false }
+        do {
+            let item = try await client.create(proposal.draft)
+            turns.append(ChatTurn(role: "assistant", text: "✓ 已创建云端任务：\(item.title)，每天 \(item.localTime)（\(item.zone)）。"))
+            persist(); WKInterfaceDevice.current().play(.success)
+        } catch {
+            self.error = "任务创建未确认成功，请先查看任务列表，避免重复创建。\n" + error.localizedDescription
+        }
+    }
+    func cancelAgentTask() { agentProposal = nil; pendingAgent = nil }
     func confirmReminder(_ proposal: ReminderProposal) async {
         // Consume the proposal first to prevent repeated taps.
         guard self.proposal?.id == proposal.id else { return }
@@ -164,7 +194,10 @@ private enum InputMode: String, Identifiable {
 struct WatchChatView: View {
     @EnvironmentObject private var settings: DeviceSettings
     @StateObject private var chat = ChatStore()
-    @State private var input = ""
+    @StateObject private var press = PressToSpeak()
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var showMore = false
+    @State private var showAgent = false
     @State private var showSettings = false
     @State private var showClear = false
     @State private var displayedCount = 80
@@ -178,6 +211,7 @@ struct WatchChatView: View {
         case "chat": inputMode = nil; showSettings = false
         case "dictate": if settings.hasKey { inputMode = .dictate } else { showSettings = true }
         case "voice": if settings.hasKey { inputMode = .voice } else { showSettings = true }
+        case "inbox": showAgent = true
         default: break
         }
     }
@@ -185,122 +219,118 @@ struct WatchChatView: View {
     var body: some View {
         NavigationStack {
             ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 9) {
-                        HStack {
-                            OrbitMark().frame(width: 23, height: 23)
-                            Text("星语").font(.headline)
-                            Spacer()
-                            Button { showBackup = true } label: { Image(systemName: "externaldrive").accessibilityLabel("本地备份") }
-                                .buttonStyle(.borderless).foregroundStyle(.secondary)
-                            Button { showSettings = true } label: { Image(systemName: "gearshape") }
-                                .buttonStyle(.borderless).foregroundStyle(.secondary)
-                                .accessibilityLabel("设置")
-                        }
-                        if settings.hasKey {
-                            HStack(spacing: 6) {
-                                Button { inputMode = .dictate } label: {
-                                    Label("听写", systemImage: "mic.fill").font(.caption)
-                                }
-                                Button { inputMode = .voice } label: {
-                                    Label("语音", systemImage: "waveform").font(.caption)
-                                }
-                            }.buttonStyle(.bordered).tint(StarTheme.accent)
-                        }
-                        if !settings.hasKey {
-                            VStack(alignment: .leading, spacing: 8) {
-                                Text("先配置 API").font(.headline)
-                                Text("打开 iPhone 上的星语，填写 Base URL、模型、API Key，发送给手表。也可以在设置里直接输入。")
-                                    .font(.footnote).foregroundStyle(.secondary)
-                                Button("配置") { showSettings = true }.tint(StarTheme.accent)
-                            }
-                        } else if chat.turns.isEmpty {
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text("你好，我是星语").font(.headline)
-                                Text("点击下方输入框，可使用键盘或系统听写。回答由你的中转站提供。")
-                                    .font(.caption2).foregroundStyle(.secondary)
-                                Button("你好，介绍一下自己") { chat.send("你好，介绍一下自己", settings: settings) }.disabled(chat.busy)
-                            }.padding(.vertical, 8)
-                        }
-                        if chat.turns.count > displayedCount {
-                            Button("显示更早的消息") { displayedCount += 80 }
-                                .font(.caption2).buttonStyle(.borderless)
-                        }
-                        ForEach(Array(chat.turns.suffix(displayedCount))) { turn in
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(turn.role == "user" ? "你" : "星语")
-                                    .font(.caption2.weight(.semibold)).foregroundStyle(turn.role == "user" ? StarTheme.accent : StarTheme.accent)
-                                Text(turn.text).font(.system(.body, design: .default)).multilineTextAlignment(.leading)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                if turn.role == "assistant" {
-                                    HStack {
-                                        Button { chat.speak(turn.text) } label: { Label("朗读", systemImage: "speaker.wave.2") }
-                                        Button { chat.stopSpeech() } label: { Image(systemName: "stop.fill").accessibilityLabel("停止朗读") }
-                                    }.font(.caption2).buttonStyle(.borderless).foregroundStyle(StarTheme.accent)
-                                }
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(9)
-                            .background(turn.role == "user" ? StarTheme.message : StarTheme.panel,
-                                        in: RoundedRectangle(cornerRadius: 11))
-                        }
-                        if !chat.liveText.isEmpty {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(chat.busy ? "星语 · 生成中" : "星语 · 未完成")
-                                    .font(.caption2.bold()).foregroundStyle(StarTheme.accent)
-                                Text(chat.liveText).font(.body).fixedSize(horizontal: false, vertical: true)
-                            }.frame(maxWidth: .infinity, alignment: .leading).padding(9)
-                                .background(StarTheme.panel, in: RoundedRectangle(cornerRadius: 11))
-                            .id("live")
-                        }
-                        if chat.busy {
-                            HStack { ProgressView().controlSize(.small); Text("AI 正在思考…").font(.caption2) }
-                            Button("停止请求", role: .cancel) { chat.stop() }.font(.caption2)
-                        }
-                        if !chat.error.isEmpty {
-                            Text(chat.error).font(.caption2).foregroundStyle(.orange)
-                            if chat.turns.last?.role == "user" {
-                                Button("重试此条（可能计费）") { chat.retry(settings: settings) }.font(.caption2).disabled(chat.busy)
-                            }
-                        }
-                        if let proposal = chat.proposal {
-                            VStack(spacing: 5) {
-                                Text("确认提醒").font(.caption.bold())
-                                Text("\(proposal.title) · \(proposal.minutes)分钟后").font(.caption2)
-                                Button("确认添加") { Task { await chat.confirmReminder(proposal) } }.tint(StarTheme.accent)
-                                Button("取消") { chat.proposal = nil }.font(.caption2)
-                            }.padding(6).background(.orange.opacity(0.15), in: RoundedRectangle(cornerRadius: 10))
-                        }
-                        if settings.hasKey {
-                            TextField("输入消息 / 听写", text: $input)
-                            Button {
-                                let text = input
-                                input = ""
-                                chat.send(text, settings: settings)
-                            } label: { Label("发送", systemImage: "arrow.up.circle.fill").frame(maxWidth: .infinity) }
-                            .buttonStyle(.borderedProminent).tint(StarTheme.accent)
-                            .disabled(chat.busy || input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        }
-                        if !chat.turns.isEmpty {
-                            Button("新对话", role: .destructive) { showClear = true }.buttonStyle(.borderless).font(.caption2)
-                        }
-                        Text(settings.hasKey ? settings.config.model : "v0.3").font(.system(size: 9)).foregroundStyle(.secondary).lineLimit(1)
-                        Color.clear.frame(height: 1).id("bottom")
+                VStack(spacing: 5) {
+                    HStack(spacing: 5) {
+                        OrbitMark().frame(width: 20, height: 20)
+                        Text("星语").font(.caption.bold())
+                        Spacer()
+                        Button { showAgent = true } label: { Image(systemName: "tray").accessibilityLabel("任务与收件箱") }
+                            .buttonStyle(.borderless).foregroundStyle(StarTheme.accent)
+                        Button { showMore = true } label: { Image(systemName: "ellipsis").accessibilityLabel("更多") }
+                            .buttonStyle(.borderless).foregroundStyle(.secondary)
                     }.padding(.horizontal, 3)
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 9) {
+                            if !settings.hasKey {
+                                Text("先配置 API").font(.headline)
+                                Text("在 iPhone 上的星语填写模型设置并同步。").font(.caption2).foregroundStyle(.secondary)
+                                Button("配置") { showSettings = true }.tint(StarTheme.accent)
+                            } else if chat.turns.isEmpty {
+                                VStack(spacing: 8) {
+                                    OrbitMark().frame(width: 46, height: 46)
+                                    Text("你好，我是星语").font(.headline)
+                                    Text("点按输入，长按麦克风说话。").font(.caption2).foregroundStyle(.secondary)
+                                }.frame(maxWidth: .infinity).padding(.vertical, 8)
+                            }
+                            if chat.turns.count > displayedCount {
+                                Button("显示更早消息") { displayedCount += 80 }.font(.caption2).buttonStyle(.borderless)
+                            }
+                            ForEach(Array(chat.turns.suffix(displayedCount))) { turn in
+                                if turn.role == "user" {
+                                    HStack { Spacer(minLength: 12)
+                                        Text(turn.text).font(.body).padding(8)
+                                            .background(StarTheme.message, in: RoundedRectangle(cornerRadius: 12))
+                                    }
+                                } else {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(turn.text).font(.body).fixedSize(horizontal: false, vertical: true)
+                                        HStack(spacing: 13) {
+                                            Button { chat.speak(turn.text) } label: { Image(systemName: "speaker.wave.2").accessibilityLabel("朗读") }
+                                            Button { chat.stopSpeech() } label: { Image(systemName: "stop.fill").accessibilityLabel("停止朗读") }
+                                        }.font(.caption2).buttonStyle(.borderless).foregroundStyle(StarTheme.accent)
+                                    }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 3)
+                                }
+                            }
+                            if !chat.liveText.isEmpty {
+                                Text(chat.liveText).font(.body).fixedSize(horizontal: false, vertical: true).id("live")
+                            }
+                            if chat.busy {
+                                HStack { ProgressView().controlSize(.small); Text("处理中").font(.caption2); Spacer()
+                                    if !chat.agentMutationBusy { Button { chat.stop() } label: { Image(systemName: "xmark.circle").accessibilityLabel("停止请求") }.buttonStyle(.borderless) }
+                                }
+                            }
+                            if !chat.error.isEmpty {
+                                Text(chat.error).font(.caption2).foregroundStyle(.orange)
+                                if chat.turns.last?.role == "user" {
+                                    Button("重试（可能计费）") { chat.retry(settings: settings) }.font(.caption2).disabled(chat.busy)
+                                }
+                            }
+                            if let proposal = chat.proposal {
+                                VStack(alignment: .leading, spacing: 5) {
+                                    Text("确认提醒").font(.caption.bold())
+                                    Text("\(proposal.title) · \(proposal.minutes)分钟后").font(.caption2)
+                                    Button("确认添加") { Task { await chat.confirmReminder(proposal) } }.tint(StarTheme.accent)
+                                    Button("取消") { chat.proposal = nil }.font(.caption2)
+                                }.padding(6).background(.orange.opacity(0.15), in: RoundedRectangle(cornerRadius: 10))
+                            }
+                            if let proposal = chat.agentProposal {
+                                AgentProposalCard(proposal: proposal, chat: chat).environmentObject(settings)
+                            }
+                            if !press.message.isEmpty { Text(press.message).font(.caption2).foregroundStyle(.secondary) }
+                            Color.clear.frame(height: 1).id("bottom")
+                        }.padding(.horizontal, 3)
+                    }
+                    if settings.hasKey {
+                        HStack(spacing: 6) {
+                            TextFieldLink(prompt: Text("输入或听写"), label: {
+                                HStack { Text("问点什么…").font(.caption2).foregroundStyle(StarTheme.muted); Spacer(minLength: 2); Image(systemName: "arrow.up.circle").font(.caption) }
+                                    .padding(.horizontal, 8).frame(minHeight: 35)
+                                    .background(StarTheme.panel, in: Capsule())
+                            }, onSubmit: { text in chat.autoRead = false; chat.send(text, settings: settings) })
+                            .buttonStyle(.plain).disabled(chat.busy || press.phase != .idle)
+                            ZStack {
+                                Circle().fill(press.phase == .recording ? Color.red.opacity(0.70) : StarTheme.panel)
+                                if press.phase == .processing { ProgressView().controlSize(.small) }
+                                else { Image(systemName: press.phase == .recording ? "waveform" : "mic.fill").font(.system(size: 17, weight: .medium)).foregroundStyle(StarTheme.accent) }
+                            }.frame(width: 38, height: 38).contentShape(Circle())
+                                .gesture(DragGesture(minimumDistance: 0).onChanged { _ in
+                                    guard !chat.busy else { return }
+                                    press.begin(onText: { text in chat.autoRead = true; chat.send(text, settings: settings) },
+                                                onFallback: { inputMode = .voice })
+                                }.onEnded { _ in press.release() })
+                                .accessibilityLabel("长按说话，松开发送")
+                                .accessibilityAddTraits(.isButton)
+                                .accessibilityAction { inputMode = .voice }
+                        }.padding(.horizontal, 2)
+                    }
                 }
                 .background(StarTheme.ink)
                 .onAppear { proxy.scrollTo("bottom", anchor: .bottom) }
-                .onChange(of: chat.turns.count) { _, _ in
-                    withAnimation { proxy.scrollTo("bottom", anchor: .bottom) }
-                }
-                .onChange(of: chat.liveText.isEmpty) { _, empty in
-                    if !empty { proxy.scrollTo("live", anchor: .bottom) }
-                }
-                .onChange(of: chat.busy) { _, _ in
-                    withAnimation { proxy.scrollTo("bottom", anchor: .bottom) }
-                }
-                .onChange(of: settings.revision) { _, _ in chat.clear() }
+                .onDisappear { press.cancel() }
+                .onChange(of: scenePhase) { _, phase in if phase != .active { press.cancel() } }
+                .onChange(of: chat.turns.count) { _, _ in withAnimation { proxy.scrollTo("bottom", anchor: .bottom) } }
+                .onChange(of: chat.liveText.isEmpty) { _, empty in if !empty { proxy.scrollTo("live", anchor: .bottom) } }
+                .onChange(of: chat.busy) { _, _ in withAnimation { proxy.scrollTo("bottom", anchor: .bottom) } }
+                .onChange(of: settings.revision) { _, _ in press.cancel(); chat.clear() }
             }
+            .confirmationDialog("更多", isPresented: $showMore) {
+                Button("任务与收件箱") { showAgent = true }
+                Button("连接设置") { showSettings = true }
+                Button("本地备份") { showBackup = true }
+                Button("新对话", role: .destructive) { showClear = true }
+                Button("取消", role: .cancel) {}
+            }
+            .sheet(isPresented: $showAgent) { AgentDashboardView().environmentObject(settings) }
             .sheet(isPresented: $showSettings) { WatchSettingsView().environmentObject(settings) }
             .sheet(isPresented: $showBackup) {
                 ScrollView {
@@ -348,6 +378,25 @@ struct WatchChatView: View {
                 Button("新对话", role: .destructive) { chat.clear() }
             }
         }
+    }
+}
+
+private struct AgentProposalCard: View {
+    let proposal: AgentTaskProposal
+    @ObservedObject var chat: ChatStore
+    @EnvironmentObject private var settings: DeviceSettings
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text("确认云端每日任务").font(.caption.bold())
+            Text(proposal.draft.title).font(.caption)
+            Text("\(proposal.draft.localTime) · \(proposal.draft.zone)").font(.caption2)
+            Text(proposal.draft.query.isEmpty ? "检索全部已配置的 RSS 来源" : "关键词：\(proposal.draft.query)").font(.caption2)
+            if proposal.draft.useModel {
+                Text("AI 摘要可能消耗中转站额度。").font(.caption2).foregroundStyle(.orange)
+            }
+            Button("确认创建") { Task { await chat.confirmAgentTask(proposal, settings: settings) } }.tint(StarTheme.accent).disabled(chat.busy)
+            Button("取消", role: .cancel) { chat.cancelAgentTask() }.font(.caption2)
+        }.padding(6).background(StarTheme.panel, in: RoundedRectangle(cornerRadius: 10))
     }
 }
 
@@ -399,7 +448,7 @@ private struct QuickInputView: View {
                 }
                 if chat.busy {
                     ProgressView("正在思考…").font(.caption)
-                    Button("停止请求") { chat.stop() }.font(.caption)
+                    if !chat.agentMutationBusy { Button("停止请求") { chat.stop() }.font(.caption) }
                 }
                 if !chat.error.isEmpty {
                     Text(chat.error).font(.caption2).foregroundStyle(.orange)
@@ -418,6 +467,7 @@ private struct QuickInputView: View {
                     Button("确认提醒") { Task { await chat.confirmReminder(proposal) } }.tint(StarTheme.accent)
                     Button("取消提醒") { chat.proposal = nil }.font(.caption2)
                 }
+                if let proposal = chat.agentProposal { AgentProposalCard(proposal: proposal, chat: chat).environmentObject(settings) }
                 Button("返回聊天") { dismiss() }.font(.caption)
             }
             .padding(4)

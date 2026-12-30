@@ -32,7 +32,7 @@ class VerifyIPATests(unittest.TestCase):
                 z.writestr(w + "/WristDemoWatch", b"invalid" if invalid_exec else bytes.fromhex("cffaedfe"))
                 if widget:
                     wr = w + "/PlugIns/WristAIComplication.appex"
-                    wi = {"CFBundleIdentifier": "wrong.id" if bad_widget_id else watch["CFBundleIdentifier"] + ".complication",
+                    wi = {"CFBundleIdentifier": "wrong.id" if bad_widget_id else watch["CFBundleIdentifier"] + ".startalkwidget",
                           "CFBundleExecutable": "WristAIComplication",
                           "CFBundleSupportedPlatforms": ["WatchOS"], "CFBundleVersion": "1",
                           "CFBundleShortVersionString": "0.1.0",
@@ -64,7 +64,7 @@ class VerifyIPATests(unittest.TestCase):
     def test_valid_widget(self):
         with tempfile.TemporaryDirectory() as tmp:
             result = validate_ipa(self.fixture(tmp, widget=True), require_widget=True)
-            self.assertEqual(result["WidgetKit"], ["com.wristdemo.installcheck.watchkitapp.complication"])
+            self.assertEqual(result["WidgetKit"], ["com.wristdemo.installcheck.watchkitapp.startalkwidget"])
 
     def test_missing_required_widget(self):
         with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(ValidationError, "embedded Watch WidgetKit"):

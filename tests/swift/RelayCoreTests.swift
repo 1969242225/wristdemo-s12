@@ -94,6 +94,32 @@ struct RelayCoreTests {
         try backupBytes.write(to: backupURL)
         let restored = try HistoryBackupStore.read(from: backupURL)
         check(restored.turns == manyTurns, "backup roundtrip failed")
+        var agentConfig = AgentConfig()
+        let token = "fake-agent-token-only-fixture-123456789"
+        for base in ["https://agent.example.test", "https://agent.example.test/api/v1/"] {
+            agentConfig.baseURL = base
+            let client = AgentClient(config: agentConfig, token: token)
+            let r = try client.request("/status")
+            check(r.url?.absoluteString == "https://agent.example.test/api/v1/status", "agent endpoint normalization failed")
+            check(r.value(forHTTPHeaderField: "Authorization") == "Bearer " + token, "agent auth header missing")
+            check(r.value(forHTTPHeaderField: "x-api-key") == nil, "mixed agent and model credentials")
+        }
+        for base in ["http://agent.example.test", "https://user:pass@agent.example.test", "https://agent.example.test/?token=x", "https://agent.example.test/other"] {
+            agentConfig.baseURL = base
+            do { _ = try agentConfig.endpoint("/status"); fatalError("accepted bad agent endpoint") } catch AgentError.invalidConfig {}
+        }
+        agentConfig.baseURL = "https://agent.example.test"
+        do { try agentConfig.validate(token: "short"); fatalError("accepted short agent token") } catch AgentError.invalidToken {}
+        let agentToolsRequest = try RelayRequestBuilder.make(config: config, key: key, messages: [], enableTools: false, enableAgent: true)
+        let agentToolsBody = try JSONSerialization.jsonObject(with: agentToolsRequest.httpBody!) as! [String: Any]
+        check((agentToolsBody["tools"] as? [[String: Any]])?.count == 3, "cloud tool schemas absent")
+        check(!String(data: agentToolsRequest.httpBody!, encoding: .utf8)!.contains(token), "agent auth leaked to model payload")
+        let taskDraft = try AgentTaskDraft(title: "  每日热点 ", query: "", localTime: "09:00", zone: "Asia/Shanghai", enabled: true, useModel: false).validated()
+        check(taskDraft.title == "每日热点" && taskDraft.localTime == "09:00", "task draft normalization")
+        do { _ = try AgentTaskDraft(title: "test", localTime: "24:00").validated(); fatalError("invalid time accepted") } catch AgentError.invalidTask {}
+        let dataFixture = Data(#"[{"id":"12345678-1234-1234-1234-123456789012","taskId":"12345678-1234-1234-1234-123456789012","title":"模拟","createdAt":1798592400000,"status":"ok","content":"正文","read":false}]"#.utf8)
+        let inbox = try JSONDecoder().decode([AgentInboxItem].self, from: dataFixture)
+        check(inbox.count == 1 && !inbox[0].read, "inbox decoding failed")
         print("RelayCore tests passed (mock data, no network).")
     }
 }

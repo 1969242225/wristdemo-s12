@@ -6,12 +6,12 @@ import WatchConnectivity
 enum DeviceKeychain {
     static let service = "com.wristdemo.relay"
     static let account = "api-key"
-    static var query: [String: Any] {
+    static func query(_ account: String = DeviceKeychain.account) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
          kSecAttrService as String: service, kSecAttrAccount as String: account]
     }
-    static func read() -> String {
-        var q = query
+    static func read(_ account: String = DeviceKeychain.account) -> String {
+        var q = query(account)
         q[kSecReturnData as String] = true
         q[kSecMatchLimit as String] = kSecMatchLimitOne
         var output: CFTypeRef?
@@ -19,22 +19,26 @@ enum DeviceKeychain {
         guard status == errSecSuccess, let data = output as? Data else { return "" }
         return String(data: data, encoding: .utf8) ?? ""
     }
-    static func save(_ key: String) throws {
+    static func save(_ key: String, account: String = DeviceKeychain.account) throws {
         let data = Data(key.utf8)
-        let status = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        let status = SecItemUpdate(query(account) as CFDictionary, [kSecValueData as String: data] as CFDictionary)
         if status == errSecSuccess { return }
         guard status == errSecItemNotFound else { throw RelayError.secretStorage }
-        var add = query
+        var add = query(account)
         add[kSecValueData as String] = data
         add[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
         guard SecItemAdd(add as CFDictionary, nil) == errSecSuccess else { throw RelayError.secretStorage }
     }
-    static func remove() { SecItemDelete(query as CFDictionary) }
+    static func remove(_ account: String = DeviceKeychain.account) { SecItemDelete(query(account) as CFDictionary) }
 }
 
 final class DeviceSettings: NSObject, ObservableObject, WCSessionDelegate {
     @Published private(set) var config: RelayConfig
     @Published private(set) var hasKey: Bool
+    @Published private(set) var agentConfig: AgentConfig
+    @Published private(set) var hasAgentToken: Bool
+    @Published var agentStatus = ""
+    private static let agentAccount = "agent-token"
     @Published private(set) var reachable = false
     @Published var status = ""
     @Published private(set) var revision = UUID()
@@ -47,6 +51,8 @@ final class DeviceSettings: NSObject, ObservableObject, WCSessionDelegate {
             self.config = config
         } else { config = RelayConfig() }
         hasKey = !DeviceKeychain.read().isEmpty
+        if let data = UserDefaults.standard.data(forKey: "agent-config-v1"), let saved = try? JSONDecoder().decode(AgentConfig.self, from: data) { agentConfig = saved } else { agentConfig = AgentConfig() }
+        hasAgentToken = !DeviceKeychain.read(Self.agentAccount).isEmpty
         super.init()
         if let backup = try? backupStore.current() { backupInfo = HistoryBackupInfo(backup) }
         if WCSession.isSupported() {
@@ -56,6 +62,26 @@ final class DeviceSettings: NSObject, ObservableObject, WCSessionDelegate {
     }
 
     var key: String { DeviceKeychain.read() }
+    var agentToken: String { DeviceKeychain.read(Self.agentAccount) }
+    var agentClient: AgentClient? {
+        let token = agentToken
+        guard (try? agentConfig.validate(token: token)) != nil else { return nil }
+        return AgentClient(config: agentConfig, token: token)
+    }
+    func saveAgent(config next: AgentConfig, token: String) throws {
+        var clean = next
+        clean.baseURL = next.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let secret = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        try clean.validate(token: secret)
+        try DeviceKeychain.save(secret, account: Self.agentAccount)
+        UserDefaults.standard.set(try JSONEncoder().encode(clean), forKey: "agent-config-v1")
+        agentConfig = clean; hasAgentToken = true
+    }
+    func clearAgent() {
+        DeviceKeychain.remove(Self.agentAccount)
+        UserDefaults.standard.removeObject(forKey: "agent-config-v1")
+        agentConfig = AgentConfig(); hasAgentToken = false; agentStatus = "本机服务端连接已清除。"
+    }
 
     func save(config next: RelayConfig, key newKey: String) throws {
         var cleaned = next
@@ -82,6 +108,16 @@ final class DeviceSettings: NSObject, ObservableObject, WCSessionDelegate {
     }
 
     #if os(iOS)
+    func sendAgentToWatch() {
+        guard WCSession.isSupported(), WCSession.default.activationState == .activated, WCSession.default.isReachable else {
+            agentStatus = RelayError.missingConnection.localizedDescription; return
+        }
+        guard let data = try? JSONEncoder().encode(agentConfig), hasAgentToken else { agentStatus = "请先保存服务端设置。"; return }
+        let token = agentToken
+        WCSession.default.sendMessage(["kind": "agent-settings-v1", "config": data, "token": token]) { [weak self] reply in
+            DispatchQueue.main.async { self?.agentStatus = reply["ok"] as? Bool == true ? "✓ 服务端设置已发送到手表。" : "手表未保存服务端设置。" }
+        } errorHandler: { [weak self] _ in DispatchQueue.main.async { self?.agentStatus = "发送失败，请打开手表后再试。" } }
+    }
     func sendToWatch() {
         guard WCSession.isSupported(), WCSession.default.activationState == .activated, WCSession.default.isReachable else {
             status = RelayError.missingConnection.localizedDescription; return
@@ -185,10 +221,22 @@ final class DeviceSettings: NSObject, ObservableObject, WCSessionDelegate {
     }
 
     #if os(iOS)
+    func session(_ session: WCSession, didReceiveMessage message: [String: Any], replyHandler: @escaping ([String: Any]) -> Void) {
+        guard message["kind"] as? String == "press-speech-local-v1", let audio = message["audio"] as? Data else { replyHandler(["ok": false]); return }
+        DispatchQueue.main.async { PhoneSpeechBridge.shared.transcribe(audio, completion: replyHandler) }
+    }
     func sessionDidBecomeInactive(_ session: WCSession) {}
     func sessionDidDeactivate(_ session: WCSession) { session.activate() }
     #else
     func session(_ session: WCSession, didReceiveMessage message: [String: Any], replyHandler: @escaping ([String: Any]) -> Void) {
+        if message["kind"] as? String == "agent-settings-v1" {
+            guard let encoded = message["config"] as? Data, let config = try? JSONDecoder().decode(AgentConfig.self, from: encoded), let token = message["token"] as? String else { replyHandler(["ok": false]); return }
+            DispatchQueue.main.async {
+                do { try self.saveAgent(config: config, token: token); self.agentStatus = "已从 iPhone 收到星语服务端设置"; replyHandler(["ok": true]) }
+                catch { self.agentStatus = "无法保存服务端设置"; replyHandler(["ok": false]) }
+            }
+            return
+        }
         guard message["kind"] as? String == "relay-settings-v2",
               let data = message["config"] as? Data,
               let config = try? JSONDecoder().decode(RelayConfig.self, from: data),

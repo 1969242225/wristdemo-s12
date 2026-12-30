@@ -14,6 +14,8 @@ struct PhoneHomeView: View {
     @State private var keyDraft = ""
     @State private var confirmWipe = false
     @State private var confirmDeleteBackup = false
+    @State private var showAgent = false
+    @State private var showAgentSettings = false
 
     var body: some View {
         NavigationStack {
@@ -80,6 +82,18 @@ struct PhoneHomeView: View {
                 } footer: {
                     Text("API Key 存在设备系统钥匙串中，不写入源码、日志或 iCloud。请求正文会直接发送给你配置的 HTTPS 服务；不要输入公司机密、密码或个人敏感信息。服务商可能计费。")
                 }
+                Section("长按语音") {
+                    Button("开启 iPhone 本机语音识别") {
+                        PhoneSpeechBridge.shared.enable { settings.status = $0 }
+                    }
+                    Text("手表长按录音，松手后发给已配对 iPhone 本机识别。音频不发送给中转站，最长 18 秒；识别不可用时改用系统听写。").font(.footnote).foregroundStyle(.secondary)
+                    Button("停用长按语音识别") { UserDefaults.standard.set(false, forKey: "press-speech-local-enabled"); settings.status = "已停用长按语音识别。" }
+                }
+                Section("星语免费云端") {
+                    Button { showAgentSettings = true } label: { Label("服务端连接 / 同步", systemImage: "cloud") }
+                    Button { showAgent = true } label: { Label("任务管理与收件箱", systemImage: "tray") }
+                    Text("任务与新闻由云端按计划执行，打开手表收件箱即可读取；暂不支持后台推送。").font(.footnote).foregroundStyle(.secondary)
+                }
                 Section("聊天记录本地备份") {
                     if let info = settings.backupInfo {
                         LabeledContent("备份记录", value: "\(info.count) 条")
@@ -101,6 +115,8 @@ struct PhoneHomeView: View {
                     Text("此操作不会清除手表端密钥，请在手表设置中单独清除。").font(.footnote).foregroundStyle(.secondary)
                 }
             }
+            .sheet(isPresented: $showAgentSettings) { AgentSettingsView().environmentObject(settings) }
+            .sheet(isPresented: $showAgent) { AgentDashboardView().environmentObject(settings) }
             .navigationTitle("星语 · 配置")
             .tint(StarTheme.accent)
             .preferredColorScheme(.dark)

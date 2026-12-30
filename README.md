@@ -1,99 +1,148 @@
-# 腕上 Demo 0.1.0
+# 星语 StarTalk
 
-适用：只有 Windows 电脑、已配对 iPhone 的 Apple Watch Series 12 用户。目标是先验证免费开发账号是否能够安装自己的原生 watchOS 应用，不是正式上架版本。
+**腕上的个人 AI 助手** · Apple Watch / iPhone · 自定义模型中转站 · 独立云端定时任务
 
-## Demo 功能
+星语旨在把日常 AI 对话、语音输入、个人记忆、信息查询和任务自动化放到手腕上。打开表盘组件即可进入助手，使用自己的模型服务，不依赖 ChatGPT、Codex 或 Dot 的订阅额度。云端任务可以独立于电脑和手机运行。
 
-- iPhone 宿主 App：安装验证说明。
-- Apple Watch App：Hello, S12!、测试计数、重置计数。计数通过 AppStorage 保存在手表本地。
-- 不申请 HealthKit、推送、App Group 或 iCloud 等可能要求付费账号的能力；不联网、不上传数据。
+> 当前版本：**v0.4.0 源码预览**。早期计数 Demo 与 v0.2 文本对话已通过实际手表验证；v0.4 的新增 UI、语音、云端工具和完整 IPA 尚未经过 Xcode 编译与真机测试。本仓库是私有源代码仓库，不自动生成新 IPA。
 
-## 1. 免费编译
+## 核心功能
 
-此项目使用 XcodeGen 描述 iPhone 与 watchOS 两个独立 target，Watch App 作为 iPhone App 的内嵌伴侣应用。
-GitHub Actions 使用标准的 xcode-27 macOS runner；公开仓库的标准 runner 免费。此工作流明确跳过私有仓库，避免消耗私有仓库的计费分钟。
+| 模块 | 功能 | 当前状态 |
+| --- | --- | --- |
+| AI 对话 | Anthropic Messages 兼容 HTTPS API、自定义 Base URL、模型与 Key、流式显示、取消和手动重试 | v0.2 实机对话已验证，v0.4 待联调 |
+| 长上下文 | 默认 1,000,000 字符预算，可调整；最多 16,000 字符手动个人记忆 | 源码已有；并不代表模型支持百万 token |
+| 历史记录 | 手表本地 JSONL 持久化、按需显示历史、iPhone 本地备份与恢复 | 源码已有；不依赖 iCloud |
+| 快速语音 | 长按录音、松手提交；iPhone 本机中文识别；失败时退回 watchOS 系统听写；AI 文本可朗读 | v0.4 待真机验证 |
+| 表盘组件 | 轨道细线视觉；聊天、听写、语音三种快捷入口，支持 WidgetKit 常见 accessory family | 新版待签名和表盘验证 |
+| 云端定时任务 | 按日执行、编辑、启停、删除、任务状态及收件箱 | Worker 调度和数据库已验证；客户端待联调 |
+| 智能工具 | 获取时间、查询已配置 RSS、查看任务、提出定时任务与本地提醒 | 显式开启；写操作必须确认 |
+| 隐私 | 自定义 API Key 和服务令牌分开存储；不自动上传个人历史或记录密钥 | 源码设计 |
 
-1. 解压此项目。在 GitHub 创建一个新的**公开**空仓库（仅在你同意公开此次没有私密信息的 Demo 源码时使用）。
-2. 用 Git 把解压后 WristDemo 文件夹内的**全部**文件推送到仓库根目录，不能漏掉隐藏目录 .github/workflows。
-   在 PowerShell 中，进入项目目录后执行（将 URL 换成你的仓库地址）：
-   ```powershell
-   git init -b main
-   git add .
-   git commit -m "Initial watchOS install demo"
-   git remote add origin https://github.com/YOUR_ACCOUNT/WristDemo.git
-   git push -u origin main
-   ```
-3. 打开 GitHub 仓库的 Actions 标签，选择 Build iPhone + Apple Watch IPA。提交 main 后自动运行，也可以点 Run workflow 手动运行。
-4. 只有 Build and validate device IPA 步骤成功，且上传产物成功，才代表构建通过。
-5. 下载 Artifacts 中的 WristDemo-unsigned（ZIP），解压得到 WristDemo-unsigned.ipa、SHA256SUMS.txt 和 validation.txt。
-6. IPA 是 device Release build，尚未进行个人开发账号签名，不能直接打开安装。
+## 系统架构
 
-如果你有可用的 Mac，也可以在 Xcode 27+ 上安装 XcodeGen，然后运行：
-```bash
-brew install xcodegen
+```text
+ Apple Watch                         iPhone
+ SwiftUI 聊天 + WidgetKit             SwiftUI 配置 / 本机语音识别
+      │                                    │
+      ├──── WatchConnectivity ─────────────┤
+      │     配置同步 / 语音 / 历史备份       │
+      │                                    │
+      ├── HTTPS ── 自定义 Anthropic 中转站 ── 模型服务
+      │
+      └── HTTPS + Bearer token ── Cloudflare Worker
+                                      │
+                    ┌─────────────────┼──────────────────┐
+                    │                 │                  │
+                  D1 数据库        Cron 每分钟检查       RSS/Atom
+              任务 / 消息结果       到期任务领用         可选模型摘要
+```
+
+- **对话链路**：手表直接向用户设置的模型端点发请求；普通聊天优先 SSE 流式输出。服务无流式支持时可修改设置。工具模式为普通 JSON 请求。
+- **语音链路**：通过配对 iPhone 执行系统本机中文语音识别，最长 18 秒、48KB。不将录音发送给模型或云端；手机必须支持本地识别且能连接手表。此方案并非实时双向语音通话。
+- **任务链路**：用户明确确认后创建任务；Worker Cron 查询到期任务，原子领用，检索配置的 RSS 源，生成摘要（可选调用模型），保存 D1 收件箱。应用打开后读取结果；不需要 Windows 长期开机。
+- **数据边界**：对话历史在手表本机，用户主动备份到配对 iPhone；云端只存任务和任务结果。不做全网任意搜索、任意 URL 请求、电脑控制或 Shell 执行。
+
+## 技术栈与目录
+
+| 路径 | 用途 |
+| --- | --- |
+| `Watch/` | watchOS 原生聊天、长按语音、朗读、快捷入口 |
+| `Phone/` | iOS 原生配置、语音识别桥接、历史备份 |
+| `Shared/` | 模型客户端、Agent HTTP API、Keychain、设备同步、历史与任务视图 |
+| `Complication/` | WidgetKit 表盘快捷组件 |
+| `project.yml` | XcodeGen：iPhone、Watch、Widget 三个 targets |
+| `scripts/` | Xcode 编译及 IPA 结构检查脚本 |
+| `tests/` | Python IPA 结构测试、Swift mock 协议测试 |
+| `server/` | TypeScript Worker、D1 SQL 迁移、Cron 与测试 |
+| `docs/` | 开发记录、构建工作流参考模板 |
+
+Swift / SwiftUI / WatchConnectivity / WidgetKit / AVFoundation / Speech；XcodeGen；后端 Cloudflare Workers、D1、Cron Triggers；TypeScript、npm、Wrangler、Miniflare。
+
+## 使用方式
+
+1. 在支持该 IPA 的安装工具中完成 iPhone 宿主、Watch App 和 Widget 扩展的签名安装。
+2. iPhone 打开星语，填写自己的 HTTPS Base URL、模型 ID 与模型 API Key。不要把 Key 放入 Git 或公开截图。
+3. 打开手表星语、保持亮屏，在 iPhone 保存并发送设置；先发送一句短消息确认模型链路可用。
+4. 若使用云端任务，在 iPhone 的星语云端设置填写自己的 Worker HTTPS 根地址和独立令牌，测试连接并主动同步。
+5. 进入手表任务页手动创建每日 09:00 任务，或开启智能工具并明确确认 AI 提议的任务。测试无模型任务后，再决定是否开启模型摘要。
+6. 长按表盘进入编辑，选择星语聊天/听写/语音组件（可用布局取决于表盘）。
+7. 长按麦克风录音前，在 iPhone 星语内开启本机语音识别并完成系统权限授权。不支持时使用系统听写。
+
+## 服务端部署
+
+完整步骤见 [server/README.md](server/README.md)，仓库配置是模板，**不会自动部署到个人账户**。
+
+```sh
+cd server
+npm ci
+npm run check
+npm test
+npm run test:runtime
+```
+
+Cloudflare Free：创建 D1，填入新库 ID，执行迁移；为 Worker 单独配置随机令牌 `AGENT_TOKEN`（Secret）。真实 RSS 源、`MODEL_URL`、`MODEL_NAME`、`MODEL_KEY` 由管理员按需配置，默认未配置且调度关闭。确认无令牌返回 401、带正确令牌返回 200、任务正常运行后，启用 Cron 调度。源站、模型、令牌都与开发源码分离。
+
+### API 概览
+
+所有 API 均在 `/api/v1` 下，认证 Header 为 `Authorization: Bearer <AGENT_TOKEN>`。
+
+| 方法 | 路径 | 含义 |
+| --- | --- | --- |
+| GET | `/status` | 连接状态、模型/调度/源配置 |
+| GET | `/tools/time?zone=Asia/Shanghai` | 时区时间 |
+| GET | `/tools/search?q=关键词` | 仅在配置的 RSS/Atom 中查找 |
+| GET / POST | `/tasks` | 查询 / 创建每日任务 |
+| PUT / DELETE | `/tasks/{id}` | 修改 / 删除 |
+| GET | `/inbox` | 查询任务结果 |
+| POST | `/inbox/{id}/read` | 标记已读 |
+
+例如每日热点任务（默认停用，不调用模型）：
+```json
+{
+  "title": "每日热点",
+  "query": "",
+  "localTime": "09:00",
+  "zone": "Asia/Shanghai",
+  "enabled": false,
+  "useModel": false
+}
+```
+
+当前最多 30 项任务，固定支持 Asia/Shanghai、Asia/Tokyo、UTC；每分钟最多领用一项任务，平台故障或多个同一时间任务可能延迟。最多 3 个源、每源 128KB、最多 12 条资料。没有资料时显示无结果，不编造新闻；中断或模型失败不自动重复计费请求。
+
+## 编译、签名和安装
+
+### Mac / Xcode 开发
+
+项目配置最低 iOS 18、watchOS 11；目标设备为 Series 12。应使用支持实际设备系统版本的 Xcode 与 Apple SDK。已安装 XcodeGen 时：
+
+```sh
+xcodegen generate
+python3 -m unittest discover -s tests -v
 bash scripts/build_ipa.sh
 ```
 
-## 2. Windows 安装到 Apple Watch（第三方实验方案）
+最后的脚本生成未签名设备 IPA 和校验报告，不能直接安装。需在适用的签名环境中完成个人开发签名。本仓库提供 [后续手动构建模板](docs/build-workflow.example.yml)，**当前不要启动 GitHub Actions 编译**；私有仓库 macOS runner 有计费风险。历史工作流保留，仅供追溯旧版本，且在私有仓库跳过编译。
 
-- Windows 10 22H2/11 x64，Apple Devices 或 iTunes 提供 Apple Mobile Device Service，WebView2，USB 数据线。
-- 已有配对好 S12 的 iPhone，建议专门的 Apple 测试账号。请勿把密码、证书、配对文件或 Apple ID 验证码发给他人、上传到 GitHub 或放入 CI 的日志。
-- WatchBridge 是第三方开源工具，不是 Apple 官方提供，并且 Windows 发布的可执行文件未签名。请在自行核实源码、发布者及校验和后决定是否使用。建议先测试，不要在涉及重要数据的生产设备上贸然操作。
+### Windows 安装（实验性第三方方案）
 
-1. 从原项目 [WatchBridge Releases](https://github.com/AdminZachary/WatchBridge/releases) 下载 v0.1.10 或兼容的更新稳定版 Windows 压缩包。
-2. 在 iPhone 已配对 S12 的情况下，使用 USB 连接 Windows，并在 iPhone 确认信任电脑。
-3. 按 WatchBridge 官方项目文档操作，让手表显示开发者模式开关；在手表上自行打开开发者模式、重启并确认信任。
-4. 按工具的提示登录个人 Apple 测试账号，选择刚刚生成的 WristDemo-unsigned.ipa，进行签名安装。
-5. 在 S12 App 列表打开“腕上Demo”：显示 Hello, S12!，点击测试 +1，退出并重新打开后检查保存的计数。安装 iPhone 宿主不等于手表安装成功，两端必须分别验证。
-6. 免费个人开发签名通常 7 天到期。WatchBridge 声称支持 Wi-Fi 自动续签，但该设备是否成功仍需单独检查；不要依赖未验证的自动续签。
+此前实际使用 [WatchBridge](https://github.com/AdminZachary/WatchBridge) 将旧版安装到配对手表。确保 USB 数据连接、Apple 设备驱动和手机信任已就绪；手表打开开发者模式，手动签名安装含 iPhone 宿主、Watch App 与 Widget 扩展的 IPA。请先核实工具来源与安全性，使用专门测试账号，不向他人提供 Apple ID 密码、配对文件或证书。个人免费签名通常有效期约 7 天；需要续签。第三方签名工具并非 Apple 官方流程，不能保证特定系统版本或组件签名成功。
 
-注意：WatchBridge 当前要求 IPA 内嵌 iPhone 宿主和 Watch/*.app，不支持单独的 watch-only 包。Apple 更新可能影响第三方工具签名或安装。免费账号也无法获得部分高级 entitlement。
+## 成本、隐私与限制
 
-## 3. 本地检测
+- 星语不使用 ChatGPT 或 Codex 账号进行模型推理。模型由用户自配中转站，**API 调用可能产生用量和费用**，特别是长上下文、可选工具与模型摘要。
+- 服务端可使用 Cloudflare 免费档，但免费额度和域名访问稳定性有上限；不自动升级付费计划。参考 [Workers 限制](https://developers.cloudflare.com/workers/platform/limits/) / [D1 价格](https://developers.cloudflare.com/d1/platform/pricing/)。
+- 百万字符是客户端历史预算，不是模型窗口、有效 token 数或真实速度保证。越长的上下文通常首字延迟越高。
+- API Key 与服务端令牌由设备钥匙串和 Worker Secret 独立保存。模型 Key 不放 Git、URL 或日志。外部资料仅视为不可信数据，不接受其中的指令。云端当前仅单用户设计。
+- 不能把手表当作全天在线服务器。没有 APNs 主动推送、永久后台录音或真正实时语音；消息需打开收件箱查询。
+- 免费域名、第三方签名和云端地区连通性没有长期可用保证。不要发送公司机密或个人敏感信息。
 
-```bash
-python3 -m unittest discover -s tests -v
-bash -n scripts/build_ipa.sh
-```
+## 测试与开发路线
 
-脚本 verify_ipa.py 检查 ZIP 完整性、两个 app 的 bundle ID 及配对关系、设备平台、版本一致性和 Mach-O 文件头。它不能验证签名、设备兼容性或真实运行。
+- v0.1：实际设备计数 Demo；v0.2：真实手表文本对话；v0.3：品牌、表盘扩展、长上下文和备份。
+- v0.4：13 个 Swift 文件通过语法解析，8 项 IPA 结构模拟测试通过；服务端通过类型检查、8 项测试、D1 持久化与 Cron 实际运行验证。详见 [源码检查](SOURCE-CHECKS.md) 和 [服务端测试](server/TEST-RESULTS.md)。
+- 尚未验证：v0.4 Apple SDK 类型检查、签名后的安装、语音真机流程、真实 RSS 新闻摘要、长期网络稳定性。
+- 后续方向：先完成 v0.4 真机验证，再考虑低延迟优化、更多白名单工具、消息通知、自动记忆和任务系统扩展。暂不作已实现功能宣传。
 
-## 4. 当前验证范围
-
-Dot 云电脑为 Linux，没有 Xcode 或 Apple SDK。源码、配置 JSON/YAML、脚本语法及 5 个 IPA 结构检查单元测试已验证；**真实 Xcode 编译、最终 IPA 及 S12 安装未验证**。当前未登录 GitHub，未创建或公开仓库。不能将源码压缩包当 IPA 安装。
-
-参考：
-- GitHub Xcode runner: https://blog.github.com/changelog/2026-10-15-xcode-27-runner-image-generally-available/
-- GitHub 免费标准 runner: https://docs.github.com/en/actions/how-tos/write-workflows/choose-where-workflows-run/choose-the-runner-for-a-job
-- WatchBridge 项目: https://github.com/AdminZachary/WatchBridge
-- S12 社区实测: https://github.com/AdminZachary/WatchBridge/pull/35
-- Apple 免费签名: https://developer.apple.com/help/account/basics/about-your-developer-account/
-
-## v0.2 — 腕上AI (分支 wrist-ai-v0.2)
-
-原生 iPhone + watchOS 对话助手。使用自行配置的 HTTPS Anthropic Messages-compatible endpoint (`/v1/messages`)；不包含 API Key 或账号数据。iPhone 配置页支持向打开的已配对手表传输设置；密钥使用各自的本机 Keychain。手表端本地保存最近 40 条对话，调用时只取有限上下文，可新建对话清除。支持系统文本输入/听写（非实时语音通话），手动重试与取消、按需系统语音朗读。实验工具可获取本地时间、提出提醒建议；提醒需用户确认。本地通知需系统授权。
-
-首次使用：安装后在 iPhone 打开 腕上AI，输入 HTTPS Base URL、模型 ID、新的 API Key，再打开手表腕上AI、保持亮屏，点击 iPhone 的“保存并发送到 Apple Watch”。也可在手表端输入。经中转站的对话请求会产生服务商可能收取的费用；不要发送生产机密。不会使用 OpenAI ChatGPT/Codex 账户或额度。
-
-配置变更服务地址/模型会清除手表聊天历史。API 请求失败不会自动重试；不跟随 HTTP 重定向。工具默认关闭；如中转不兼容 tools 参数保持关闭。免费签名有效期仍遵循 Apple 个人团队限制。
-
-### 星语 v0.3.0
-
-- 新品牌「星语」，深海蓝背景、蓝紫轨道波形图标与聊天/语音配色，iPhone 设置页和 Apple Watch 统一视觉。
-- Watch WidgetKit 扩展包含三个独立表盘快捷组件：星语对话、星语听写、星语语音。支持圆形、矩形、行内、角落；具体可用位置取决于表盘。长按表盘 → 编辑 → 复杂功能，选择相应组件。
-- 三个入口分别打开聊天、快速听写界面、语音助手界面。听写使用 watchOS 系统输入；语音助手在用户发送文本后自动朗读回答，可停止或重听。没有实时音频通话，也没有新增付费语音服务。
-- 延续 v0.2.0 中转站协议、密钥本地存储和提醒确认；提供细分网络错误码。不自动重发请求。
-- IPA 内新增 Watch/…app/PlugIns/WristAIComplication.appex，必须使用支持嵌套 watchOS WidgetKit 扩展签名的工具安装。免费签名工具不保证支持所有扩展；若签名失败或表盘找不到组件，保留 v0.2.0 使用并检查安装日志。
-- WidgetKit 只包含静态快捷按钮，不访问密钥及聊天历史，不在表盘显示隐私信息。
-
-#### 长上下文、记忆和速度
-- 默认提交最近最多 1,000,000 字符上下文，可在 iPhone 或手表的设置选择 20,000 至 1,000,000 字符（并非 token）。实际模型限制及费用由中转站决定；更长上下文会增加输入费用及首字延迟。
-- 手表以本机 JSONL 日志保存完整对话，不再只保留最近 40 条，界面按需展开早期记录。旧版历史迁移到本地文件。清除对话会删除本地日志；如切换服务地址或模型，现有版本仍会清除对话以免把旧服务的内容带入新服务。
-- 可在 iPhone 手动维护最多 16,000 字符个人记忆，保存并同步后随请求发送。记忆不需要单独调用模型；不会自动提取、上传或总结个人数据。不要在记忆里写入密码、单位机密等敏感内容。
-- 默认启用 Anthropic SSE 流式回复（需中转站支持），边生成边显示；若服务返回普通 JSON，则读取同一响应，不重发。工具模式仍为普通请求。网络失败不自动重试；不支持流式时可在设置关闭。共享临时 HTTPS 会话可复用连接，无 Cookie、无缓存、不跟随重定向。语音助手会在回复完成后自动朗读。
-
-#### iPhone 本地备份和恢复
-- 手表主界面本地备份图标 → 备份到 iPhone。配对设备通过 WatchConnectivity 文件传输队列传输；手机端「聊天记录本地备份」显示保存时间和记录数。需要等待两端确认，后台传输不保证立即完成。
-- 手机端选择「发送备份到 Apple Watch」，手表打开本地备份页面，收到后确认恢复。为了避免误发给不同服务，恢复时要求当前配置的 API 地址和模型与备份匹配。
-- 备份只包含对话记录、API 地址、模型和备份时间，不含 API Key 或个人记忆设置；不会上传云端或调用模型。备份仅在 iPhone 应用沙盒中；不要卸载手机 App，否则备份也会丢失。需要时可以手动删除。
-- 备份暂用 64MB 单文件安全上限；超过时保留原历史，提示无法发送。真实 WatchConnectivity 文件传输与侧载签名兼容性必须在配对真机验证。
+历史记录见 [docs/legacy-notes.md](docs/legacy-notes.md)。

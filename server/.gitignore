@@ -1,0 +1,9 @@
+node_modules/
+.npm-cache/
+.wrangler/
+.dry-run/
+.dev.vars*
+.env*
+*.log
+
+dist/
