@@ -11,7 +11,7 @@ jobs:
     # Do not use an xlarge runner or private-repository paid minutes.
     # The workflow is intentionally limited to public source-only demo repos.
     if: github.event.repository.private == false
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 20
     steps:
       - name: Checkout
