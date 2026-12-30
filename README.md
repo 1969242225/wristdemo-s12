@@ -68,3 +68,11 @@ Dot 云电脑为 Linux，没有 Xcode 或 Apple SDK。源码、配置 JSON/YAML�
 - WatchBridge 项目: https://github.com/AdminZachary/WatchBridge
 - S12 社区实测: https://github.com/AdminZachary/WatchBridge/pull/35
 - Apple 免费签名: https://developer.apple.com/help/account/basics/about-your-developer-account/
+
+## v0.2 — 腕上AI (分支 wrist-ai-v0.2)
+
+原生 iPhone + watchOS 对话助手。使用自行配置的 HTTPS Anthropic Messages-compatible endpoint (`/v1/messages`)；不包含 API Key 或账号数据。iPhone 配置页支持向打开的已配对手表传输设置；密钥使用各自的本机 Keychain。手表端本地保存最近 40 条对话，调用时只取有限上下文，可新建对话清除。支持系统文本输入/听写（非实时语音通话），手动重试与取消、按需系统语音朗读。实验工具可获取本地时间、提出提醒建议；提醒需用户确认。本地通知需系统授权。
+
+首次使用：安装后在 iPhone 打开 腕上AI，输入 HTTPS Base URL、模型 ID、新的 API Key，再打开手表腕上AI、保持亮屏，点击 iPhone 的“保存并发送到 Apple Watch”。也可在手表端输入。经中转站的对话请求会产生服务商可能收取的费用；不要发送生产机密。不会使用 OpenAI ChatGPT/Codex 账户或额度。
+
+配置变更服务地址/模型会清除手表聊天历史。API 请求失败不会自动重试；不跟随 HTTP 重定向。工具默认关闭；如中转不兼容 tools 参数保持关闭。免费签名有效期仍遵循 Apple 个人团队限制。

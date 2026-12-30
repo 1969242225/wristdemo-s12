@@ -7,21 +7,22 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "0.1.0"
-    CURRENT_PROJECT_VERSION: "1"
+    MARKETING_VERSION: "0.2.0"
+    CURRENT_PROJECT_VERSION: "2"
     CODE_SIGN_STYLE: Automatic
 targets:
   WristDemo:
     type: application
     platform: iOS
     sources:
+      - path: Shared
       - path: Phone
         excludes:
           - Info.plist
     info:
       path: Phone/Info.plist
       properties:
-        CFBundleDisplayName: 腕上Demo
+        CFBundleDisplayName: 腕上AI
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         UILaunchScreen: {}
@@ -39,13 +40,14 @@ targets:
     type: application
     platform: watchOS
     sources:
+      - path: Shared
       - path: Watch
         excludes:
           - Info.plist
     info:
       path: Watch/Info.plist
       properties:
-        CFBundleDisplayName: 腕上Demo
+        CFBundleDisplayName: 腕上AI
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         WKApplication: true

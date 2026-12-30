@@ -3,7 +3,7 @@ name: Build iPhone + Apple Watch IPA
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, wrist-ai-v0.2]
 
 permissions:
   contents: read
@@ -26,6 +26,10 @@ jobs:
           xcodegen --version
       - name: Check IPA validator
         run: python3 -m unittest discover -s tests -v
+      - name: Test RelayCore with mock data
+        run: |
+          swiftc -swift-version 5 Shared/RelayCore.swift tests/swift/RelayCoreTests.swift -o /tmp/wrist-relay-tests
+          /tmp/wrist-relay-tests
       - name: Build and validate device IPA
         run: bash scripts/build_ipa.sh
       - name: Upload IPA and checksum
