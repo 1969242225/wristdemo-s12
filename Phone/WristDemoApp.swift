@@ -13,14 +13,16 @@ struct PhoneHomeView: View {
     @State private var draft = RelayConfig()
     @State private var keyDraft = ""
     @State private var confirmWipe = false
+    @State private var confirmDeleteBackup = false
 
     var body: some View {
         NavigationStack {
             Form {
                 Section {
                     VStack(alignment: .leading, spacing: 10) {
-                        Image(systemName: "sparkle.magnifyingglass").font(.system(size: 40)).foregroundStyle(.mint)
-                        Text("腕上AI").font(.largeTitle.bold())
+                        OrbitMark().frame(width: 66, height: 66)
+                        Text("星语").font(.largeTitle.bold())
+                        Text("你的腕上智能伙伴").font(.headline).foregroundStyle(StarTheme.accent)
                         Text("在 iPhone 配置自定义 API，再把设置发送给你的 Apple Watch。").foregroundStyle(.secondary)
                     }.padding(.vertical, 5)
                 }
@@ -33,6 +35,24 @@ struct PhoneHomeView: View {
                     Stepper("最大输出：\(draft.maxTokens)", value: $draft.maxTokens, in: 256...4096, step: 256)
                     Toggle("本地智能工具（实验）", isOn: $draft.useTools)
                     Text("默认只进行对话。开启后可查询时间、提出提醒建议（必须在手表确认）。中转站不支持工具时关闭。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                Section("长期记忆与速度") {
+                    Toggle("流式回复", isOn: $draft.streamReplies)
+                    Picker("上下文上限", selection: $draft.contextCharacters) {
+                        ForEach(RelayConfig.contextOptions, id: \.self) { count in
+                            Text("\(count / 1000) 千字符").tag(count)
+                        }
+                    }
+                    Text("默认最高 100 万字符（不是 token）。实际容量取决于模型和中转站。流式可边生成边显示；工具模式使用普通回复。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    Text("我的长期记忆").font(.headline)
+                    TextEditor(text: $draft.personalMemory)
+                        .frame(minHeight: 100)
+                        .onChange(of: draft.personalMemory) { _, value in
+                            if value.count > 16_000 { draft.personalMemory = String(value.prefix(16_000)) }
+                        }
+                    Text("可填写你的称呼、偏好、工作、目标；保存并同步手表后，每次请求都会发送到你配置的 API。不要填写密码、密钥或单位机密。")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 Section {
@@ -60,13 +80,35 @@ struct PhoneHomeView: View {
                 } footer: {
                     Text("API Key 存在设备系统钥匙串中，不写入源码、日志或 iCloud。请求正文会直接发送给你配置的 HTTPS 服务；不要输入公司机密、密码或个人敏感信息。服务商可能计费。")
                 }
+                Section("聊天记录本地备份") {
+                    if let info = settings.backupInfo {
+                        LabeledContent("备份记录", value: "\(info.count) 条")
+                        LabeledContent("最后备份", value: info.created.formatted(date: .abbreviated, time: .shortened))
+                        Button {
+                            settings.restoreToWatch()
+                        } label: { Label("发送备份到 Apple Watch", systemImage: "arrow.down.to.line") }
+                        Button("删除本机备份", role: .destructive) { confirmDeleteBackup = true }
+                    } else {
+                        Text("暂无备份。在手表点击右上角本地备份图标，选择备份到 iPhone。")
+                            .foregroundStyle(.secondary)
+                    }
+                    if !settings.backupStatus.isEmpty { Text(settings.backupStatus).font(.footnote) }
+                    Text("备份保存在本机应用沙盒，不含 API Key，不进入 iCloud。恢复须在手表再次确认；卸载手机端 App 会丢失本机备份。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
                 Section {
                     Button("清除 iPhone 端密钥与设置", role: .destructive) { confirmWipe = true }
                     Text("此操作不会清除手表端密钥，请在手表设置中单独清除。").font(.footnote).foregroundStyle(.secondary)
                 }
             }
-            .navigationTitle("配置助手")
+            .navigationTitle("星语 · 配置")
+            .tint(StarTheme.accent)
+            .preferredColorScheme(.dark)
             .onAppear { draft = settings.config }
+            .confirmationDialog("删除 iPhone 本地聊天备份？", isPresented: $confirmDeleteBackup) {
+                Button("删除", role: .destructive) { settings.removeBackup() }
+                Button("取消", role: .cancel) {}
+            }
             .confirmationDialog("清除本机密钥和设置？", isPresented: $confirmWipe) {
                 Button("清除", role: .destructive) { settings.clear(); draft = settings.config; keyDraft = ""; settings.status = "本机设置已清除。" }
             }

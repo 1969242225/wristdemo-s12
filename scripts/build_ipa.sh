@@ -34,9 +34,10 @@ if [[ ! -d "$watch" ]]; then
 fi
 xcrun vtool -show-build "$app/WristDemo"
 xcrun vtool -show-build "$watch/WristDemoWatch"
+xcrun vtool -show-build "$watch/PlugIns/WristAIComplication.appex/WristAIComplication"
 mkdir -p build/staging/Payload
 ditto "$app" "build/staging/Payload/WristDemo.app"
 ditto -c -k --norsrc --keepParent build/staging/Payload dist/WristDemo-unsigned.ipa
-python3 scripts/verify_ipa.py dist/WristDemo-unsigned.ipa | tee dist/validation.txt
+python3 scripts/verify_ipa.py --require-widget dist/WristDemo-unsigned.ipa | tee dist/validation.txt
 (cd dist && shasum -a 256 WristDemo-unsigned.ipa > SHA256SUMS.txt)
 echo "Created: dist/WristDemo-unsigned.ipa"

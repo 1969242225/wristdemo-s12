@@ -44,6 +44,56 @@ struct RelayCoreTests {
         check(ReminderProposal(title: "测试", minutes: 0) == nil, "invalid interval")
         check(ReminderProposal(title: "测试", minutes: 10081) == nil, "unbounded interval")
         check(ReminderProposal(title: "测试", minutes: 5) != nil, "valid reminder")
+        // v0.2 config migrates without losing endpoint, model or secret storage.
+        let legacy = Data(#"{"baseURL":"https://example.test","model":"legacy","useTools":false,"maxTokens":1024}"#.utf8)
+        let upgraded = try JSONDecoder().decode(RelayConfig.self, from: legacy)
+        check(upgraded.model == "legacy" && upgraded.contextLimit == 1_000_000 && upgraded.streamReplies,
+              "legacy config migration failed")
+        var longConfig = upgraded
+        longConfig.contextCharacters = 1_000_000
+        longConfig.personalMemory = "喜欢简洁直接的回答"
+        let encoded = try JSONEncoder().encode(longConfig)
+        let decoded = try JSONDecoder().decode(RelayConfig.self, from: encoded)
+        check(decoded == longConfig, "config round trip failed")
+        let manyTurns = (0..<400).map { index in ChatTurn(role: index % 2 == 0 ? "user" : "assistant", text: String(repeating: "历史", count: 350)) }
+        let longHistory = RelayRequestBuilder.history(manyTurns, limit: 1_000_000)
+        check(longHistory.count == 400, "long history unexpectedly truncated")
+        let smallHistory = RelayRequestBuilder.history(manyTurns, limit: 20_000)
+        check(smallHistory.count < 40 && smallHistory.first?["role"] as? String == "user", "context budget not respected")
+        let streamReq = try RelayRequestBuilder.make(config: longConfig, key: key, messages: longHistory, enableTools: false, streaming: true)
+        let streamBody = try JSONSerialization.jsonObject(with: streamReq.httpBody!) as! [String: Any]
+        check(streamBody["stream"] as? Bool == true, "stream flag missing")
+        check(streamReq.value(forHTTPHeaderField: "Accept") == "text/event-stream", "stream accept missing")
+        check((streamBody["system"] as? String)?.contains(longConfig.personalMemory) == true, "memory not included")
+        var parser = RelayStreamParser()
+        _ = try parser.consume("event: content_block_delta")
+        _ = try parser.consume(#"data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"hidden"}}"#)
+        let partial = try parser.consume(#"data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"你好"}}"#)
+        check(partial == "你好", "stream first text missing")
+        _ = try parser.consume(#"data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"，星语"}}"#)
+        do { _ = try parser.answer(); fatalError("accepted interrupted stream") } catch RelayError.streamInterrupted {}
+        _ = try parser.consume(#"data: {"type":"message_stop"}"#)
+        let final = try parser.answer()
+        check(final == "你好，星语", "stream output incorrect")
+        var errorParser = RelayStreamParser()
+        do {
+            _ = try errorParser.consume(#"data: {"type":"error","error":{"type":"overloaded_error"}}"#)
+            fatalError("accepted stream error")
+        } catch RelayError.streamFailed {}
+        let backup = try HistoryBackup(config: longConfig, turns: manyTurns)
+        check(backup.turns.count == 400 && backup.mayRestore(to: longConfig), "backup data incorrect")
+        var otherConfig = longConfig
+        otherConfig.baseURL = "https://different.example.test"
+        check(!backup.mayRestore(to: otherConfig), "wrong endpoint permitted")
+        let backupBytes = try JSONEncoder().encode(backup)
+        let backupJSON = try JSONSerialization.jsonObject(with: backupBytes) as! [String: Any]
+        check(backupJSON["key"] == nil && backupJSON["personalMemory"] == nil, "private settings leaked into backup")
+        do { _ = try HistoryBackup(config: longConfig, turns: []); fatalError("empty backup allowed") } catch BackupError.invalid {}
+        let backupURL = FileManager.default.temporaryDirectory.appendingPathComponent("star-test-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: backupURL) }
+        try backupBytes.write(to: backupURL)
+        let restored = try HistoryBackupStore.read(from: backupURL)
+        check(restored.turns == manyTurns, "backup roundtrip failed")
         print("RelayCore tests passed (mock data, no network).")
     }
 }

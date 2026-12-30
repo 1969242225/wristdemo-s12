@@ -11,7 +11,7 @@ import sys
 class ValidationError(ValueError):
     pass
 
-def validate_ipa(path):
+def validate_ipa(path, require_widget=False):
     with ZipFile(path) as archive:
         names = set(archive.namelist())
         corrupt = archive.testzip()
@@ -76,15 +76,37 @@ def validate_ipa(path):
             raise ValidationError("iPhone and Watch marketing versions do not match")
         check_executable(phone_root, phone)
         check_executable(watch_root, watch)
-        return {"iPhone": phone_id, "Watch": watch_id, "watch_path": watch_root,
+        widgets = sorted(n for n in names if n.startswith(watch_root + "/PlugIns/")
+                         and len(PurePosixPath(n).parts) == 7 and n.endswith(".appex/Info.plist"))
+        if require_widget and len(widgets) != 1:
+            raise ValidationError("Expected one embedded Watch WidgetKit .appex")
+        widget_ids = []
+        for widget_plist in widgets:
+            widget = read_plist(widget_plist)
+            widget_id = widget.get("CFBundleIdentifier")
+            if not isinstance(widget_id, str) or not widget_id.startswith(watch_id + "."):
+                raise ValidationError("Widget ID does not begin with Watch app ID")
+            if widget.get("NSExtension", {}).get("NSExtensionPointIdentifier") != "com.apple.widgetkit-extension":
+                raise ValidationError("Watch extension is not WidgetKit")
+            if "WatchOS" not in widget.get("CFBundleSupportedPlatforms", []):
+                raise ValidationError("Widget target is not a Watch device build")
+            if any(widget.get(k) != watch.get(k) for k in ("CFBundleVersion", "CFBundleShortVersionString")):
+                raise ValidationError("Widget version does not match Watch")
+            check_executable(widget_plist.removesuffix("/Info.plist"), widget)
+            widget_ids.append(widget_id)
+        if require_widget and not any("wristai" in entry.get("CFBundleURLSchemes", [])
+                                      for entry in watch.get("CFBundleURLTypes", [])):
+            raise ValidationError("Watch shortcut URL scheme missing")
+        return {"iPhone": phone_id, "Watch": watch_id, "watch_path": watch_root, "WidgetKit": widget_ids,
                 "iOS_minimum": phone.get("MinimumOSVersion"), "watchOS_minimum": watch.get("MinimumOSVersion")}
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("ipa")
+    parser.add_argument("--require-widget", action="store_true")
     args = parser.parse_args()
     try:
-        result = validate_ipa(args.ipa)
+        result = validate_ipa(args.ipa, require_widget=args.require_widget)
         print("IPA bundle structure: PASS")
         for key, value in result.items():
             print(f"{key}: {value}")

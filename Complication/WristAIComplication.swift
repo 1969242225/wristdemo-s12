@@ -1,0 +1,98 @@
+import SwiftUI
+import WidgetKit
+
+private struct ShortcutEntry: TimelineEntry {
+    let date: Date
+}
+
+private struct ShortcutProvider: TimelineProvider {
+    func placeholder(in context: Context) -> ShortcutEntry { ShortcutEntry(date: .now) }
+    func getSnapshot(in context: Context, completion: @escaping (ShortcutEntry) -> Void) {
+        completion(ShortcutEntry(date: .now))
+    }
+    func getTimeline(in context: Context, completion: @escaping (Timeline<ShortcutEntry>) -> Void) {
+        completion(Timeline(entries: [ShortcutEntry(date: .now)], policy: .never))
+    }
+}
+
+private enum Shortcut: String {
+    case chat, dictate, voice
+    var title: String {
+        switch self {
+        case .chat: return "星语对话"
+        case .dictate: return "星语听写"
+        case .voice: return "星语语音"
+        }
+    }
+    var symbol: String {
+        switch self {
+        case .chat: return "bubble.left.and.bubble.right.fill"
+        case .dictate: return "mic.fill"
+        case .voice: return "waveform"
+        }
+    }
+    var subtitle: String {
+        switch self {
+        case .chat: return "打开星语"
+        case .dictate: return "说话转文字"
+        case .voice: return "听写并朗读回复"
+        }
+    }
+    var destination: URL { URL(string: "wristai://\(rawValue)")! }
+}
+
+private struct ShortcutView: View {
+    @Environment(\.widgetFamily) var family
+    let shortcut: Shortcut
+
+    var body: some View {
+        Group {
+            switch family {
+            case .accessoryInline:
+                Label(shortcut.title, systemImage: shortcut.symbol)
+            case .accessoryRectangular:
+                HStack(spacing: 6) {
+                    Image(systemName: shortcut.symbol).font(.title3)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(shortcut.title).font(.headline)
+                        Text(shortcut.subtitle).font(.caption2)
+                    }.lineLimit(1)
+                    Spacer(minLength: 0)
+                }
+            case .accessoryCorner:
+                Image(systemName: shortcut.symbol)
+                    .font(.title2)
+                    .widgetLabel { Text(shortcut.title) }
+            default:
+                ZStack {
+                    AccessoryWidgetBackground()
+                    Image(systemName: shortcut.symbol).font(.title2).widgetAccentable()
+                }
+            }
+        }
+        .widgetURL(shortcut.destination)
+        .containerBackground(.clear, for: .widget)
+        .accessibilityLabel(shortcut.title)
+    }
+}
+
+private struct ShortcutWidget: Widget {
+    let shortcut: Shortcut
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: "WristAI.\(shortcut.rawValue)", provider: ShortcutProvider()) { _ in
+            ShortcutView(shortcut: shortcut)
+        }
+        .configurationDisplayName(shortcut.title)
+        .description(shortcut.subtitle)
+        .supportedFamilies([.accessoryCircular, .accessoryRectangular, .accessoryInline, .accessoryCorner])
+    }
+}
+
+@main
+struct WristAIWidgets: WidgetBundle {
+    var body: some Widget {
+        ShortcutWidget(shortcut: .chat)
+        ShortcutWidget(shortcut: .dictate)
+        ShortcutWidget(shortcut: .voice)
+    }
+}
