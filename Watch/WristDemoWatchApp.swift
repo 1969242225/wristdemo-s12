@@ -22,6 +22,9 @@ final class ChatStore: ObservableObject {
     private var pendingAgent: AgentClient?
     @Published private(set) var liveText = ""
     var autoRead = false
+    var continuousVoice = false
+    private var voiceBuffer = VoiceSentenceBuffer()
+    var isSpeaking: Bool { speaker.isSpeaking }
     private var task: Task<Void, Never>?
     private var generation = UUID()
     private let historyKey = "chat-history-v2"
@@ -30,7 +33,11 @@ final class ChatStore: ObservableObject {
 
     func speak(_ text: String) {
         speaker.stopSpeaking(at: .immediate)
-        let utterance = AVSpeechUtterance(string: String(text.prefix(1500)))
+        enqueueSpeech(String(text.prefix(1500)))
+    }
+    private func enqueueSpeech(_ text: String) {
+        guard !text.isEmpty else { return }
+        let utterance = AVSpeechUtterance(string: text)
         utterance.voice = AVSpeechSynthesisVoice(language: "zh-CN")
         speaker.speak(utterance)
     }
@@ -87,6 +94,8 @@ final class ChatStore: ObservableObject {
         task?.cancel()
         task = nil
         busy = false
+        liveText = ""
+        stopSpeech()
     }
     func send(_ text: String, settings: DeviceSettings) {
         let trimmed = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(12_000))
@@ -105,6 +114,8 @@ final class ChatStore: ObservableObject {
         let agent = settings.agentConfig.useTools ? settings.agentClient : nil
         do { try config.validate(key: key) } catch { self.error = error.localizedDescription; return }
         let snapshot = turns
+        let readContinuously = continuousVoice
+        voiceBuffer = VoiceSentenceBuffer()
         liveText = ""
         error = ""
         proposal = nil
@@ -119,6 +130,10 @@ final class ChatStore: ObservableObject {
                     await MainActor.run {
                         guard let self, self.generation == token, !Task.isCancelled else { return }
                         self.liveText = text
+                        if readContinuously, self.continuousVoice {
+                            let segments = self.voiceBuffer.consume(text)
+                            for segment in segments { self.enqueueSpeech(segment) }
+                        }
                     }
                 }
                 guard generation == token, !Task.isCancelled else { return }
@@ -129,7 +144,11 @@ final class ChatStore: ObservableObject {
                 pendingAgent = reply.agentTask == nil ? nil : agent
                 persist()
                 WKInterfaceDevice.current().play(.success)
-                if autoRead { speak(reply.text) }
+                if readContinuously {
+                    if continuousVoice {
+                        for segment in voiceBuffer.consume(reply.text, final: true) { enqueueSpeech(segment) }
+                    }
+                } else if autoRead { speak(reply.text) }
             } catch is CancellationError {
                 // User cancelled. Nothing is retried automatically.
             } catch {
@@ -204,6 +223,9 @@ struct WatchChatView: View {
     @State private var confirmRestore = false
     @State private var showBackup = false
     @State private var inputMode: InputMode?
+    @AppStorage("watch-chat-font-size") private var chatFontSize = 14.0
+    @ScaledMetric(relativeTo: .body) private var chatTextScale: CGFloat = 1
+    private var messageFont: Font { .system(size: CGFloat(chatFontSize) * chatTextScale) }
 
     private func openShortcut(_ url: URL) {
         guard url.scheme == "wristai" else { return }
@@ -219,18 +241,31 @@ struct WatchChatView: View {
     var body: some View {
         NavigationStack {
             ScrollViewReader { proxy in
-                VStack(spacing: 5) {
-                    HStack(spacing: 5) {
-                        OrbitMark().frame(width: 20, height: 20)
-                        Text("星语").font(.caption.bold())
-                        Spacer()
-                        Button { showAgent = true } label: { Image(systemName: "tray").accessibilityLabel("任务与收件箱") }
-                            .buttonStyle(.borderless).foregroundStyle(StarTheme.accent)
-                        Button { showMore = true } label: { Image(systemName: "ellipsis").accessibilityLabel("更多") }
-                            .buttonStyle(.borderless).foregroundStyle(.secondary)
+                VStack(spacing: 3) {
+                    // Option A: keep the brand and both destinations in one slim row.
+                    HStack(spacing: 3) {
+                        OrbitMark().frame(width: 15, height: 15)
+                        Text("星语").font(.caption2.weight(.semibold))
+                        Spacer(minLength: 2)
+                        Button { showAgent = true } label: {
+                            Image(systemName: "tray")
+                                .font(.system(size: 15, weight: .medium))
+                                .frame(minWidth: 27, minHeight: 24)
+                                .contentShape(Rectangle())
+                                .accessibilityLabel("任务与收件箱")
+                        }
+                        .buttonStyle(.plain).foregroundStyle(StarTheme.accent)
+                        Button { showMore = true } label: {
+                            Image(systemName: "ellipsis")
+                                .font(.system(size: 15, weight: .medium))
+                                .frame(minWidth: 27, minHeight: 24)
+                                .contentShape(Rectangle())
+                                .accessibilityLabel("更多")
+                        }
+                        .buttonStyle(.plain).foregroundStyle(.secondary)
                     }.padding(.horizontal, 3)
                     ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 9) {
+                        LazyVStack(alignment: .leading, spacing: 6) {
                             if !settings.hasKey {
                                 Text("先配置 API").font(.headline)
                                 Text("在 iPhone 上的星语填写模型设置并同步。").font(.caption2).foregroundStyle(.secondary)
@@ -239,7 +274,7 @@ struct WatchChatView: View {
                                 VStack(spacing: 8) {
                                     OrbitMark().frame(width: 46, height: 46)
                                     Text("你好，我是星语").font(.headline)
-                                    Text("点按输入，长按麦克风说话。").font(.caption2).foregroundStyle(.secondary)
+                                    Text("轻点麦克风连续对话，长按说话。").font(.caption2).foregroundStyle(.secondary)
                                 }.frame(maxWidth: .infinity).padding(.vertical, 8)
                             }
                             if chat.turns.count > displayedCount {
@@ -247,22 +282,37 @@ struct WatchChatView: View {
                             }
                             ForEach(Array(chat.turns.suffix(displayedCount))) { turn in
                                 if turn.role == "user" {
-                                    HStack { Spacer(minLength: 12)
-                                        Text(turn.text).font(.body).padding(8)
-                                            .background(StarTheme.message, in: RoundedRectangle(cornerRadius: 12))
+                                    HStack(spacing: 2) {
+                                        Spacer(minLength: 8)
+                                        Text(turn.text)
+                                            .font(messageFont)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                            .padding(.horizontal, 7).padding(.vertical, 5)
+                                            .background(StarTheme.message, in: RoundedRectangle(cornerRadius: 9))
                                     }
                                 } else {
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        Text(turn.text).font(.body).fixedSize(horizontal: false, vertical: true)
-                                        HStack(spacing: 13) {
-                                            Button { chat.speak(turn.text) } label: { Image(systemName: "speaker.wave.2").accessibilityLabel("朗读") }
-                                            Button { chat.stopSpeech() } label: { Image(systemName: "stop.fill").accessibilityLabel("停止朗读") }
-                                        }.font(.caption2).buttonStyle(.borderless).foregroundStyle(StarTheme.accent)
-                                    }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 3)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(turn.text).font(messageFont)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                        HStack(spacing: 9) {
+                                            Button { chat.speak(turn.text) } label: {
+                                                Image(systemName: "speaker.wave.2")
+                                                    .frame(minWidth: 24, minHeight: 21)
+                                                    .contentShape(Rectangle())
+                                                    .accessibilityLabel("朗读")
+                                            }
+                                            Button { chat.stopSpeech() } label: {
+                                                Image(systemName: "stop.fill")
+                                                    .frame(minWidth: 24, minHeight: 21)
+                                                    .contentShape(Rectangle())
+                                                    .accessibilityLabel("停止朗读")
+                                            }
+                                        }.font(.caption2).buttonStyle(.plain).foregroundStyle(StarTheme.accent)
+                                    }.frame(maxWidth: .infinity, alignment: .leading)
                                 }
                             }
                             if !chat.liveText.isEmpty {
-                                Text(chat.liveText).font(.body).fixedSize(horizontal: false, vertical: true).id("live")
+                                Text(chat.liveText).font(messageFont).fixedSize(horizontal: false, vertical: true).id("live")
                             }
                             if chat.busy {
                                 HStack { ProgressView().controlSize(.small); Text("处理中").font(.caption2); Spacer()
@@ -286,32 +336,33 @@ struct WatchChatView: View {
                             if let proposal = chat.agentProposal {
                                 AgentProposalCard(proposal: proposal, chat: chat).environmentObject(settings)
                             }
-                            if !press.message.isEmpty { Text(press.message).font(.caption2).foregroundStyle(.secondary) }
+
                             Color.clear.frame(height: 1).id("bottom")
                         }.padding(.horizontal, 3)
                     }
                     if settings.hasKey {
-                        HStack(spacing: 6) {
+                        PressSpeechStatus(press: press)
+                        HStack(spacing: 0) {
                             TextFieldLink(prompt: Text("输入或听写"), label: {
-                                HStack { Text("问点什么…").font(.caption2).foregroundStyle(StarTheme.muted); Spacer(minLength: 2); Image(systemName: "arrow.up.circle").font(.caption) }
-                                    .padding(.horizontal, 8).frame(minHeight: 35)
-                                    .background(StarTheme.panel, in: Capsule())
+                                HStack {
+                                    Text("问点什么…").font(.caption2).foregroundStyle(StarTheme.muted)
+                                    Spacer(minLength: 2)
+                                }
+                                .padding(.leading, 9)
+                                .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
+                                .contentShape(Rectangle())
                             }, onSubmit: { text in chat.autoRead = false; chat.send(text, settings: settings) })
-                            .buttonStyle(.plain).disabled(chat.busy || press.phase != .idle)
-                            ZStack {
-                                Circle().fill(press.phase == .recording ? Color.red.opacity(0.70) : StarTheme.panel)
-                                if press.phase == .processing { ProgressView().controlSize(.small) }
-                                else { Image(systemName: press.phase == .recording ? "waveform" : "mic.fill").font(.system(size: 17, weight: .medium)).foregroundStyle(StarTheme.accent) }
-                            }.frame(width: 38, height: 38).contentShape(Circle())
-                                .gesture(DragGesture(minimumDistance: 0).onChanged { _ in
-                                    guard !chat.busy else { return }
-                                    press.begin(onText: { text in chat.autoRead = true; chat.send(text, settings: settings) },
-                                                onFallback: { inputMode = .voice })
-                                }.onEnded { _ in press.release() })
-                                .accessibilityLabel("长按说话，松开发送")
-                                .accessibilityAddTraits(.isButton)
-                                .accessibilityAction { inputMode = .voice }
-                        }.padding(.horizontal, 2)
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("输入或听写消息")
+                            .disabled(chat.busy || press.phase != .idle)
+                            PressSpeechButton(press: press, disabled: chat.busy, compact: true,
+                                onStart: { chat.stopSpeech() },
+                                onText: { text in chat.autoRead = true; chat.send(text, settings: settings) },
+                                onAccessibleInput: { inputMode = .voice },
+                                onTap: { inputMode = .voice })
+                        }
+                        .background(StarTheme.panel, in: Capsule())
+                        .padding(.horizontal, 2)
                     }
                 }
                 .background(StarTheme.ink)
@@ -368,15 +419,131 @@ struct WatchChatView: View {
             }
             .sheet(item: $inputMode, onDismiss: {
                 chat.autoRead = false
+                chat.continuousVoice = false
                 chat.stopSpeech()
             }) { mode in
-                QuickInputView(mode: mode, chat: chat).environmentObject(settings)
+                if mode == .voice {
+                    LiveVoiceView(chat: chat).environmentObject(settings)
+                } else {
+                    QuickInputView(mode: mode, chat: chat, press: press).environmentObject(settings)
+                }
             }
             .onOpenURL(perform: openShortcut)
             .tint(StarTheme.accent)
             .confirmationDialog("清除当前对话历史？", isPresented: $showClear) {
                 Button("新对话", role: .destructive) { chat.clear() }
             }
+        }
+    }
+}
+
+// An uninterrupted touch owns exactly one recording. Keep the control mounted
+// while capturing, and cancel an interrupted gesture rather than sending it.
+private struct PressSpeechButton: View {
+    @ObservedObject var press: PressToSpeak
+    var disabled: Bool
+    var compact = false
+    var onStart: () -> Void
+    var onText: (String) -> Void
+    var onAccessibleInput: () -> Void
+    var onTap: (() -> Void)? = nil
+    @GestureState private var touchActive = false
+    @State private var ownsTouch = false
+    @State private var touchID = UUID()
+    @State private var holdTask: Task<Void, Never>?
+    @State private var holdStarted = false
+    @State private var touchStart: TimeInterval = 0
+    private let holdThreshold: TimeInterval = 0.24
+
+    var body: some View {
+        ZStack {
+            Circle().fill(press.phase == .recording || press.phase == .ready
+                ? Color.red.opacity(0.70) : (compact ? Color.clear : StarTheme.panel))
+            if press.phase == .processing {
+                ProgressView().controlSize(.small)
+            } else {
+                Image(systemName: press.phase == .recording || press.phase == .ready ? "waveform" : "mic.fill")
+                    .font(.system(size: 17, weight: .medium))
+                    .foregroundStyle(StarTheme.accent)
+            }
+        }
+        .frame(width: compact ? 36 : 42, height: compact ? 36 : 42)
+        .opacity(disabled && press.phase == .idle ? 0.5 : 1)
+        .contentShape(Circle())
+        .highPriorityGesture(DragGesture(minimumDistance: 0)
+            .updating($touchActive) { _, active, _ in active = true }
+            .onChanged { _ in
+                guard !ownsTouch, !disabled, press.phase == .idle else { return }
+                ownsTouch = true
+                touchID = UUID()
+                touchStart = ProcessInfo.processInfo.systemUptime
+                holdStarted = false
+                let id = touchID
+                if onTap == nil {
+                    holdStarted = true
+                    onStart()
+                    press.begin(onText: onText)
+                } else {
+                    holdTask = Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: UInt64(holdThreshold * 1_000_000_000))
+                        guard !Task.isCancelled, ownsTouch, touchID == id, !disabled else { return }
+                        holdStarted = true
+                        onStart()
+                        press.begin(onText: onText)
+                    }
+                }
+            }
+            .onEnded { _ in
+                guard ownsTouch else { return }
+                ownsTouch = false
+                holdTask?.cancel(); holdTask = nil
+                if holdStarted {
+                    holdStarted = false
+                    press.release()
+                } else if ProcessInfo.processInfo.systemUptime - touchStart < holdThreshold {
+                    onTap?()
+                }
+            })
+        .onChange(of: touchActive) { _, active in
+            guard !active, ownsTouch else { return }
+            let id = touchID
+            // GestureState also resets on cancellation. Allow a normal onEnded
+            // to run first; if it never arrives, discard the unsent capture.
+            DispatchQueue.main.async {
+                guard ownsTouch, touchID == id else { return }
+                ownsTouch = false
+                holdTask?.cancel(); holdTask = nil
+                holdStarted = false
+                press.cancel()
+            }
+        }
+        .onDisappear {
+            holdTask?.cancel(); holdTask = nil
+            if ownsTouch { ownsTouch = false; holdStarted = false; press.cancel() }
+        }
+        .accessibilityLabel(onTap == nil ? "长按说话，松开发送" : "轻点连续语音，长按说话")
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction { onAccessibleInput() }
+    }
+}
+
+private struct PressSpeechStatus: View {
+    @ObservedObject var press: PressToSpeak
+
+    var body: some View {
+        if press.phase == .recording {
+            Text("正在录音 · 松手发送").font(.caption2.bold()).foregroundStyle(.red)
+        } else if press.phase == .ready {
+            Text("已录满 18 秒 · 松手发送").font(.caption2.bold()).foregroundStyle(.orange)
+        } else if press.phase == .processing {
+            HStack(spacing: 4) {
+                ProgressView().controlSize(.small)
+                Text("iPhone 正在识别…").font(.caption2)
+                Button("取消") { press.cancel() }.font(.caption2).buttonStyle(.borderless)
+            }
+        } else if !press.message.isEmpty {
+            Text(press.message).font(.caption2).foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 }
@@ -400,20 +567,207 @@ private struct AgentProposalCard: View {
     }
 }
 
-// The relay is text-only. Voice mode uses native keyboard dictation and on-device
-// speech synthesis rather than sending audio to a separate service.
+// Foreground continuous-turn voice mode: auto endpoint detection, the same
+// local-phone ASR / text model, then incremental TTS. Do not listen during
+// playback until watch hardware echo cancellation is verified.
+private struct LiveVoiceView: View {
+    @ObservedObject var chat: ChatStore
+    @StateObject private var capture = PressToSpeak()
+    @EnvironmentObject private var settings: DeviceSettings
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var running = false
+    @State private var waitingForReply = false
+    @State private var speaking = false
+    @State private var quietSince: TimeInterval?
+    @State private var sessionID = UUID()
+    @State private var transcript = ""
+    @State private var status = ""
+    @AppStorage("watch-chat-font-size") private var chatFontSize = 14.0
+    @ScaledMetric(relativeTo: .body) private var chatTextScale: CGFloat = 1
+    private var messageFont: Font { .system(size: CGFloat(chatFontSize) * chatTextScale) }
+
+    private var title: String {
+        if speaking { return "星语正在说话" }
+        if chat.busy { return "星语正在思考" }
+        if capture.phase == .processing { return "正在识别" }
+        if running, capture.phase == .recording { return capture.detectedSpeech ? "正在听你说" : "直接开口说话" }
+        if running { return "准备收听" }
+        return "语音已暂停"
+    }
+
+    private func start() {
+        guard settings.hasKey, !chat.busy, !chat.agentMutationBusy else { return }
+        guard chat.proposal == nil, chat.agentProposal == nil else {
+            status = "请先确认或取消待处理任务。"; return
+        }
+        chat.stopSpeech()
+        chat.error = ""
+        status = ""
+        sessionID = UUID()
+        running = true
+        waitingForReply = false
+        quietSince = nil
+        listen()
+    }
+
+    private func listen() {
+        guard running, !chat.busy, !chat.isSpeaking, capture.phase == .idle else { return }
+        let id = sessionID
+        capture.begin(automatic: true) { text in
+            guard running, sessionID == id, !chat.busy else { return }
+            transcript = text
+            waitingForReply = true
+            quietSince = nil
+            chat.continuousVoice = true
+            chat.autoRead = true
+            chat.send(text, settings: settings)
+        }
+        if capture.phase == .idle { running = false }
+    }
+
+    private func tick() {
+        let playing = chat.isSpeaking
+        if speaking != playing { speaking = playing }
+        guard running else { return }
+        if waitingForReply {
+            if chat.busy || playing { quietSince = nil; return }
+            if !chat.error.isEmpty || chat.proposal != nil || chat.agentProposal != nil {
+                pause(cancelRequest: false)
+                return
+            }
+            let now = ProcessInfo.processInfo.systemUptime
+            if let quietSince, now - quietSince >= 0.35 {
+                waitingForReply = false
+                self.quietSince = nil
+                listen()
+            } else if quietSince == nil {
+                quietSince = now
+            }
+        } else if capture.phase == .idle {
+            running = false // Speech timeout, permission, connection or ASR failure.
+            chat.continuousVoice = false
+            chat.autoRead = false
+        }
+    }
+
+    private func pause(cancelRequest: Bool = true) {
+        sessionID = UUID()
+        running = false
+        capture.cancel()
+        if cancelRequest, waitingForReply, chat.busy, !chat.agentMutationBusy { chat.stop() }
+        chat.stopSpeech()
+        chat.continuousVoice = false
+        chat.autoRead = false
+        waitingForReply = false
+        quietSince = nil
+        speaking = false
+    }
+
+    private func interrupt() {
+        guard !chat.agentMutationBusy else { return }
+        if chat.busy { chat.stop() }
+        chat.stopSpeech()
+        speaking = false
+        if chat.proposal != nil || chat.agentProposal != nil {
+            pause(cancelRequest: false)
+        } else {
+            // Wait briefly for speaker output to settle before opening the mic.
+            waitingForReply = true
+            quietSince = nil
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 5) {
+            HStack(spacing: 4) {
+                OrbitMark(voice: true, active: running).frame(width: 22, height: 22)
+                Text("实时语音").font(.caption.bold())
+                Spacer()
+                Text("实验").font(.caption2).foregroundStyle(.secondary)
+            }
+            Text(title).font(.caption2.bold())
+                .foregroundStyle(capture.phase == .recording ? .green : StarTheme.accent)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 6) {
+                    if !transcript.isEmpty {
+                        Text(transcript).font(messageFont).foregroundStyle(StarTheme.accent)
+                    }
+                    if !chat.liveText.isEmpty {
+                        Text(chat.liveText).font(messageFont).fixedSize(horizontal: false, vertical: true)
+                    } else if let last = chat.turns.last, last.role == "assistant" {
+                        Text(last.text).font(messageFont).fixedSize(horizontal: false, vertical: true)
+                    } else if transcript.isEmpty {
+                        Text("说完停顿自动发送（消耗文本额度），回复结束后继续收听。")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
+                    if !capture.message.isEmpty {
+                        Text(capture.message).font(.caption2).foregroundStyle(.orange)
+                    }
+                    if !chat.error.isEmpty {
+                        Text(chat.error).font(.caption2).foregroundStyle(.orange)
+                    }
+                    if !status.isEmpty {
+                        Text(status).font(.caption2).foregroundStyle(.orange)
+                    }
+                    if let proposal = chat.proposal {
+                        Text("确认提醒：\(proposal.title)").font(.caption)
+                        Button("确认添加") { Task { await chat.confirmReminder(proposal) } }.disabled(chat.busy)
+                        Button("取消") { chat.proposal = nil }.font(.caption2)
+                    }
+                    if let proposal = chat.agentProposal {
+                        AgentProposalCard(proposal: proposal, chat: chat).environmentObject(settings)
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }
+            HStack(spacing: 4) {
+                if running {
+                    if (chat.busy || speaking), !chat.agentMutationBusy {
+                        Button("打断") { interrupt() }.tint(StarTheme.accent)
+                    } else {
+                        Button("暂停") { pause() }.tint(StarTheme.accent)
+                    }
+                } else {
+                    Button("继续") { start() }
+                        .tint(StarTheme.accent).disabled(chat.busy || chat.agentMutationBusy)
+                }
+                Button("结束") { pause(); dismiss() }.tint(.red)
+            }.font(.caption2).buttonStyle(.bordered)
+        }
+        .padding(.horizontal, 3)
+        .background(StarTheme.ink)
+        .task {
+            start()
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                guard !Task.isCancelled else { return }
+                tick()
+            }
+        }
+        .onChange(of: scenePhase) { _, phase in if phase != .active { pause() } }
+        .onDisappear { pause() }
+    }
+}
+
+// Both the chat bar and the voice shortcut use the same local press-to-speak
+// capture. Native keyboard dictation is always available as an explicit alternative.
 private struct QuickInputView: View {
     let mode: InputMode
     @ObservedObject var chat: ChatStore
+    @ObservedObject var press: PressToSpeak
     @EnvironmentObject private var settings: DeviceSettings
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @State private var text = ""
     @FocusState private var focused: Bool
+    @AppStorage("watch-chat-font-size") private var chatFontSize = 14.0
+    @ScaledMetric(relativeTo: .body) private var chatTextScale: CGFloat = 1
+    private var messageFont: Font { .system(size: CGFloat(chatFontSize) * chatTextScale) }
 
     private var isVoice: Bool { mode == .voice }
     private var latestAnswer: String? { chat.turns.last(where: { $0.role == "assistant" })?.text }
     private var canSend: Bool {
-        settings.hasKey && !chat.busy && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        settings.hasKey && !chat.busy && press.phase == .idle && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private func send() {
@@ -427,19 +781,20 @@ private struct QuickInputView: View {
     }
 
     var body: some View {
-        ScrollView {
+        VStack(spacing: 4) {
+            ScrollView {
             VStack(spacing: 8) {
-                OrbitMark(voice: true, active: chat.busy)
+                OrbitMark(voice: true, active: chat.busy || press.phase == .recording)
                     .frame(width: 74, height: 74)
                 Text(isVoice ? "随时开口" : "快速听写").font(.headline)
-                Text(isVoice ? "使用系统听写，发送后自动朗读回答。" : "点输入框的麦克风，确认文字后发送。")
+                Text(isVoice ? "按住下方麦克风说话，松手发送。也可使用系统听写。" : "点输入框的麦克风，确认文字后发送。")
                     .font(.caption2).foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                 if isVoice, !chat.liveText.isEmpty {
-                    Text(chat.liveText).font(.footnote)
+                    Text(chat.liveText).font(messageFont)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 } else if isVoice, let answer = latestAnswer {
-                    Text(answer).font(.footnote)
+                    Text(answer).font(messageFont)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     HStack {
                         Button { chat.speak(answer) } label: { Label("重听", systemImage: "speaker.wave.2") }
@@ -459,6 +814,7 @@ private struct QuickInputView: View {
                 TextField("开始听写 / 输入", text: $text)
                     .focused($focused)
                     .onSubmit(send)
+                    .disabled(press.phase != .idle)
                 Button(action: send) {
                     Label("发送", systemImage: "arrow.up.circle.fill")
                 }.buttonStyle(.borderedProminent).tint(StarTheme.accent).disabled(!canSend)
@@ -471,9 +827,19 @@ private struct QuickInputView: View {
                 Button("返回聊天") { dismiss() }.font(.caption)
             }
             .padding(4)
+            }
+            if isVoice {
+                PressSpeechStatus(press: press)
+                PressSpeechButton(press: press, disabled: chat.busy || !settings.hasKey,
+                    onStart: { chat.stopSpeech() },
+                    onText: { message in chat.autoRead = true; chat.send(message, settings: settings) },
+                    onAccessibleInput: { focused = true })
+            }
         }
         .background(StarTheme.ink)
         .onAppear { chat.autoRead = isVoice }
+        .onDisappear { press.cancel() }
+        .onChange(of: scenePhase) { _, phase in if phase != .active { press.cancel() } }
     }
 }
 
@@ -484,11 +850,18 @@ struct WatchSettingsView: View {
     @State private var newKey = ""
     @State private var message = ""
     @State private var showWipe = false
+    @AppStorage("watch-chat-font-size") private var chatFontSize = 14.0
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 9) {
                 Text("连接设置").font(.headline)
+                Picker("聊天字号", selection: $chatFontSize) {
+                    Text("更小 13").tag(13.0)
+                    Text("紧凑 14（默认）").tag(14.0)
+                    Text("标准 15").tag(15.0)
+                    Text("较大 17").tag(17.0)
+                }
                 Text("Base URL").font(.caption2)
                 TextField("HTTPS 地址", text: $draft.baseURL)
                 Text("模型 ID").font(.caption2)

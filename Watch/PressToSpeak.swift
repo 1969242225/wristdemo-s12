@@ -5,62 +5,58 @@ import WatchConnectivity
 
 @MainActor
 final class PressToSpeak: ObservableObject {
-    enum Phase: Equatable { case idle, arming, recording, processing }
+    enum Phase: Equatable { case idle, recording, ready, processing }
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var message = ""
-    private var pressed = false
     private var generation = UUID()
     private var recorder: AVAudioRecorder?
     private var file: URL?
-    private var arm: Task<Void, Never>?
+    private var startedAt: TimeInterval?
+    private var audioActive = false
+    private var requestingPermission = false
     private var limit: Task<Void, Never>?
+    private var meter: Task<Void, Never>?
+    private var voiceGate = VoiceActivityGate()
+    @Published private(set) var detectedSpeech = false
     private var replyTimeout: Task<Void, Never>?
     private var onText: ((String) -> Void)?
-    private var onFallback: (() -> Void)?
 
-    func begin(onText: @escaping (String) -> Void, onFallback: @escaping () -> Void) {
-        guard !pressed, phase == .idle else { return }
-        pressed = true; phase = .arming; message = ""
-        self.onText = onText; self.onFallback = onFallback
-        let g = UUID(); generation = g
-        arm = Task {
-            try? await Task.sleep(nanoseconds: 240_000_000)
-            guard !Task.isCancelled, self.pressed, self.generation == g else { return }
-            guard WCSession.isSupported(), WCSession.default.isReachable else {
-                self.fallback("需连接已配对 iPhone，改用系统听写。"); return
-            }
+    // Manual capture is released by the gesture; automatic capture ends on silence.
+    // Neither path silently switches to another screen on permission/connection errors.
+    func begin(automatic: Bool = false, onText: @escaping (String) -> Void) {
+        guard phase == .idle, !requestingPermission else { return }
+        message = ""
+        switch AVAudioApplication.shared.recordPermission {
+        case .denied:
+            message = "麦克风未授权。请在手表隐私设置中允许星语访问麦克风。"
+            return
+        case .undetermined:
+            requestingPermission = true
+            message = "首次使用请允许麦克风权限，授权后重新开始。"
             AVAudioApplication.requestRecordPermission { allowed in
                 Task { @MainActor in
-                    guard self.pressed, self.generation == g else { return }
-                    guard allowed else { self.fallback("麦克风未授权，改用系统听写。"); return }
-                    self.startRecording(g)
+                    self.requestingPermission = false
+                    self.message = allowed
+                        ? "权限已开启，请重新开始语音。"
+                        : "麦克风未授权，请在手表隐私设置中开启。"
                 }
             }
+            return
+        case .granted:
+            break
+        @unknown default:
+            message = "无法确认麦克风权限，请检查手表设置。"
+            return
         }
-    }
-    func release() {
-        guard pressed else { return }
-        pressed = false; arm?.cancel(); arm = nil
-        if phase == .arming { fallback(""); return }
-        if phase == .recording { finishRecording() }
-    }
-    func cancel() {
-        generation = UUID(); pressed = false; arm?.cancel(); limit?.cancel(); replyTimeout?.cancel()
-        arm = nil; limit = nil; replyTimeout = nil
-        recorder?.stop(); recorder = nil; removeFile()
-        if phase == .recording { try? AVAudioSession.sharedInstance().setActive(false) }
-        phase = .idle; onText = nil; onFallback = nil
-    }
-    private func removeFile() { if let file { try? FileManager.default.removeItem(at: file) }; file = nil }
-    private func fallback(_ text: String) {
-        let action = onFallback
-        cancel(); message = text; action?()
-    }
-    private func startRecording(_ g: UUID) {
+
+        let g = UUID()
+        generation = g
+        self.onText = onText
         do {
             let audio = AVAudioSession.sharedInstance()
             try audio.setCategory(.record, mode: .default)
             try audio.setActive(true)
+            audioActive = true
             let f = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("m4a")
             file = f
             let r = try AVAudioRecorder(url: f, settings: [
@@ -68,41 +64,132 @@ final class PressToSpeak: ObservableObject {
                 AVSampleRateKey: 16_000, AVNumberOfChannelsKey: 1,
                 AVEncoderBitRateKey: 16_000, AVEncoderAudioQualityKey: AVAudioQuality.medium.rawValue
             ])
-            guard r.record(forDuration: 18) else { throw AgentError.invalidResponse }
-            recorder = r; phase = .recording; WKInterfaceDevice.current().play(.start)
+            recorder = r
+            r.isMeteringEnabled = automatic
+            voiceGate = VoiceActivityGate()
+            detectedSpeech = false
+            guard r.record(forDuration: PressSpeechPolicy.maxDuration) else { throw AgentError.invalidResponse }
+            startedAt = ProcessInfo.processInfo.systemUptime
+            phase = .recording
+            if automatic {
+                meter = Task {
+                    while !Task.isCancelled, self.generation == g, self.phase == .recording {
+                        try? await Task.sleep(nanoseconds: UInt64(VoiceActivityGate.sampleInterval * 1_000_000_000))
+                        guard !Task.isCancelled, self.generation == g, self.phase == .recording,
+                              let recorder = self.recorder, let startedAt = self.startedAt else { return }
+                        recorder.updateMeters()
+                        let decision = self.voiceGate.observe(power: recorder.averagePower(forChannel: 0),
+                            elapsed: ProcessInfo.processInfo.systemUptime - startedAt)
+                        self.detectedSpeech = self.voiceGate.heardSpeech
+                        switch decision {
+                        case .listening: continue
+                        case .utteranceEnded: self.finishRecording(); return
+                        case .noSpeech: self.fail("一段时间未检测到说话，已暂停。"); return
+                        }
+                    }
+                }
+            } else {
+                WKInterfaceDevice.current().play(.start)
+            }
             limit = Task {
-                try? await Task.sleep(nanoseconds: 18_000_000_000)
+                try? await Task.sleep(nanoseconds: UInt64(PressSpeechPolicy.maxDuration * 1_000_000_000))
                 guard !Task.isCancelled, self.generation == g, self.phase == .recording else { return }
-                self.pressed = false; self.finishRecording()
+                if automatic {
+                    if self.voiceGate.heardSpeech { self.finishRecording() }
+                    else { self.fail("未检测到说话，已暂停。") }
+                } else {
+                    self.stopCapture()
+                    self.phase = .ready // Manual capture waits for release before sending.
+                    WKInterfaceDevice.current().play(.stop)
+                }
             }
         } catch {
-            try? AVAudioSession.sharedInstance().setActive(false)
-            fallback("无法录音，改用系统听写。")
+            fail("无法开始录音，请检查麦克风权限，停止其他音频后重试。")
         }
     }
+
+    func release() {
+        guard phase == .recording || phase == .ready else { return }
+        let duration = startedAt.map { ProcessInfo.processInfo.systemUptime - $0 } ?? 0
+        guard PressSpeechPolicy.canSubmit(duration: duration) else {
+            fail("请按住麦克风说话，松手后发送。")
+            return
+        }
+        finishRecording()
+    }
+
+    func cancel() {
+        generation = UUID()
+        replyTimeout?.cancel(); replyTimeout = nil
+        stopCapture()
+        removeFile()
+        startedAt = nil
+        detectedSpeech = false
+        phase = .idle
+        onText = nil
+    }
+
+    private func stopCapture() {
+        limit?.cancel(); limit = nil
+        meter?.cancel(); meter = nil
+        recorder?.stop(); recorder = nil
+        if audioActive {
+            try? AVAudioSession.sharedInstance().setActive(false)
+            audioActive = false
+        }
+    }
+
+    private func removeFile() {
+        if let file { try? FileManager.default.removeItem(at: file) }
+        file = nil
+    }
+
+    private func fail(_ reason: String) {
+        cancel()
+        message = reason
+    }
+
     private func finishRecording() {
-        limit?.cancel(); limit = nil; recorder?.stop(); recorder = nil
-        try? AVAudioSession.sharedInstance().setActive(false)
-        guard let file, let data = try? Data(contentsOf: file), !data.isEmpty, data.count <= 48_000 else { fallback("录音无效，改用系统听写。"); return }
-        removeFile(); phase = .processing
+        stopCapture()
+        guard let file, let data = try? Data(contentsOf: file),
+              PressSpeechPolicy.canTransfer(byteCount: data.count) else {
+            fail("录音无效或文件过大，请缩短语音后重试。")
+            return
+        }
+        removeFile()
+        // Allow local capture even while the phone session is being established.
+        // Only require the phone when transcription is actually requested.
+        guard WCSession.isSupported(),
+              WCSession.default.activationState == .activated,
+              WCSession.default.isReachable else {
+            fail("无法连接 iPhone。请打开并解锁 iPhone 上的星语，开启本机语音识别后重试。")
+            return
+        }
+        phase = .processing
+        WKInterfaceDevice.current().play(.stop)
         let g = generation
-        guard WCSession.default.isReachable else { fallback("iPhone 连接已断开，改用系统听写。"); return }
         replyTimeout = Task {
             try? await Task.sleep(nanoseconds: 32_000_000_000)
-            guard !Task.isCancelled, self.generation == g else { return }
-            self.fallback("识别超时，改用系统听写。")
+            guard !Task.isCancelled, self.generation == g, self.phase == .processing else { return }
+            self.fail("iPhone 语音识别超时，请打开手机星语后重试。")
         }
         WCSession.default.sendMessage(["kind": "press-speech-local-v1", "audio": data]) { reply in
             Task { @MainActor in
                 guard self.generation == g, self.phase == .processing else { return }
-                if reply["ok"] as? Bool == true, let text = reply["text"] as? String, !text.isEmpty {
-                    let action = self.onText; self.cancel(); action?(text)
-                } else { self.fallback(reply["error"] as? String ?? "语音识别失败，改用系统听写。") }
+                if reply["ok"] as? Bool == true, let raw = reply["text"] as? String,
+                   let text = PressSpeechPolicy.normalizedTranscript(raw) {
+                    let action = self.onText
+                    self.cancel()
+                    self.message = ""
+                    action?(text)
+                } else {
+                    self.fail(reply["error"] as? String ?? "语音识别失败，请检查 iPhone 上的本机语音识别。")
+                }
             }
         } errorHandler: { _ in
             Task { @MainActor in
-                guard self.generation == g else { return }
-                self.fallback("语音传输失败，改用系统听写。")
+                guard self.generation == g, self.phase == .processing else { return }
+                self.fail("语音传输失败，请打开并解锁 iPhone 上的星语后重试。")
             }
         }
     }
