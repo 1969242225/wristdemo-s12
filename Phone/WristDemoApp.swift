@@ -41,6 +41,8 @@ struct PhoneHomeView: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 Section("长期记忆与速度") {
+                    Toggle("全网搜索工具", isOn: $draft.webAgentSearch)
+                    Text("实时查询通过星语云端搜索、阅读网页。每次最多 3 次工具调用、4 轮模型请求；中转站可能计费。").font(.caption2).foregroundStyle(.secondary)
                     Toggle("流式回复", isOn: $draft.streamReplies)
                     Picker("上下文上限", selection: $draft.contextCharacters) {
                         ForEach(RelayConfig.contextOptions, id: \.self) { count in
