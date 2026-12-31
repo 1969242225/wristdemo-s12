@@ -2,6 +2,12 @@ name: Build iPhone + Apple Watch IPA
 
 on:
   workflow_dispatch:
+    inputs:
+      publish_existing:
+        description: "Publish verified v0.5.0 artifact as a public prerelease (no rebuild)"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -10,7 +16,7 @@ jobs:
   build:
     # Do not use an xlarge runner or private-repository paid minutes.
     # The workflow is intentionally limited to public source-only demo repos.
-    if: github.event.repository.private == false
+    if: github.event.repository.private == false && inputs.publish_existing != true
     runs-on: macos-26-intel
     timeout-minutes: 20
     steps:
@@ -45,3 +51,77 @@ jobs:
           path: build/xcodebuild.log
           if-no-files-found: ignore
           retention-days: 7
+
+  publish_v050:
+    # Explicit opt-in, exact public branch; never rebuild or publish on push.
+    if: github.event.repository.private == false && inputs.publish_existing == true && github.ref == 'refs/heads/wrist-ai-v0.5'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Checkout exact compiled source
+        uses: actions/checkout@v4
+        with:
+          ref: 72dfa8ce71d561b425f4256939afef83f8e24ec4
+          persist-credentials: false
+      - name: Validate source workflow run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh run view 52886066412 --json conclusion,headSha,headBranch | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["conclusion"]=="success" and d["headSha"]=="72dfa8ce71d561b425f4256939afef83f8e24ec4" and d["headBranch"]=="wrist-ai-v0.5"; print("Original v0.5.0 build verified")'
+      - name: Download existing successful artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: WristDemo-unsigned
+          path: release-artifact
+          run-id: 52886066412
+          github-token: ${{ github.token }}
+      - name: Verify package and stage release assets
+        run: |
+          set -euo pipefail
+          cd release-artifact
+          sha256sum -c SHA256SUMS.txt
+          python3 ../scripts/verify_ipa.py --require-widget WristDemo-unsigned.ipa
+          python3 - <<'PYVERIFY'
+          from zipfile import ZipFile
+          import plistlib,re
+          with ZipFile("WristDemo-unsigned.ipa") as z:
+              p=plistlib.loads(z.read("Payload/WristDemo.app/Info.plist"))
+              assert p["CFBundleShortVersionString"]=="0.5.0" and str(p["CFBundleVersion"])=="5"
+              pattern=re.compile(rb"sk-[A-Za-z0-9]{32,}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")
+              for name in z.namelist():
+                  if not name.endswith("/") and pattern.search(z.read(name)):
+                      raise RuntimeError("Possible embedded credential found; publication aborted")
+          print("v0.5.0 build 5 package and credential-pattern scan passed")
+          PYVERIFY
+          cp WristDemo-unsigned.ipa StarTalk-v0.5.0-unsigned.ipa
+          sha256sum StarTalk-v0.5.0-unsigned.ipa > StarTalk-v0.5.0-SHA256SUMS.txt
+      - name: Create and publish public prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if gh release view v0.5.0 >/dev/null 2>&1; then
+            echo "v0.5.0 release already exists; do not overwrite"
+            exit 1
+          fi
+          cat > /tmp/startalk-release-notes.md <<'NOTES'
+          星语 StarTalk v0.5.0 · 实验预发布
+
+          - 轻点麦克风进入连续语音；长按录音、松手发送。
+          - A 紧凑聊天布局，可调字号，默认 14 pt。
+          - iPhone 本机识别和手表朗读；AI 文本由自行配置的中转站提供。
+          - 本版本是未签名设备 IPA，需要自行签名；真机语音交互和表盘组件尚待验证，非实时双工通话。
+          - 未嵌入 API Key 或私有云端令牌。
+
+          从成功的 Xcode [构建 #9](https://github.com/1969242225/wristdemo-s12/actions/runs/52886066412) 原样发布，未重新编译。
+          NOTES
+          gh release create v0.5.0 release-artifact/StarTalk-v0.5.0-unsigned.ipa release-artifact/StarTalk-v0.5.0-SHA256SUMS.txt --target 72dfa8ce71d561b425f4256939afef83f8e24ec4 --title "星语 StarTalk v0.5.0 (unsigned preview)" --notes-file /tmp/startalk-release-notes.md --draft --prerelease
+          gh release view v0.5.0 --json assets,isDraft --jq '. as $r | ($r.isDraft and ($r.assets | map(.name) | sort == ["StarTalk-v0.5.0-SHA256SUMS.txt","StarTalk-v0.5.0-unsigned.ipa"]))' | grep -qx true
+          gh release edit v0.5.0 --draft=false
+          gh release view v0.5.0 --json url,isDraft,isPrerelease,assets
