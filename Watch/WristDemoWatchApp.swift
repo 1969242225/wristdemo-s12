@@ -877,12 +877,24 @@ struct WatchSettingsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 9) {
                 Text("连接设置").font(.headline)
-                Picker("聊天字号", selection: $chatFontSize) {
-                    Text("更小 13").tag(13.0)
-                    Text("紧凑 14（默认）").tag(14.0)
-                    Text("标准 15").tag(15.0)
-                    Text("较大 17").tag(17.0)
+                Text("聊天字号 · \(Int(chatFontSize))").font(.caption2)
+                HStack(spacing: 4) {
+                    ForEach([13.0, 14.0, 15.0, 17.0], id: \.self) { size in
+                        Button {
+                            chatFontSize = size
+                        } label: {
+                            Text("\(Int(size))")
+                                .font(.caption.bold())
+                                .frame(maxWidth: .infinity, minHeight: 34)
+                                .background(chatFontSize == size ? StarTheme.accent.opacity(0.3) : StarTheme.panel,
+                                            in: RoundedRectangle(cornerRadius: 8))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("聊天字号 \(Int(size))")
+                        .accessibilityAddTraits(chatFontSize == size ? .isSelected : [])
+                    }
                 }
+                .fixedSize(horizontal: false, vertical: true)
                 Toggle("沉浸式布局", isOn: $immersiveLayout)
                 Text("减少上下留白；若圆角裁切或时间重叠，可关闭。").font(.caption2).foregroundStyle(.secondary)
                 Text("Base URL").font(.caption2)
@@ -891,12 +903,29 @@ struct WatchSettingsView: View {
                 TextField("模型", text: $draft.model)
                 SecureField(settings.hasKey ? "留空保留 Key" : "输入 Key", text: $newKey)
                 Toggle("实验工具", isOn: $draft.useTools)
+                Toggle("全网搜索工具", isOn: $draft.webAgentSearch)
+                Text("实时查询通过星语云端搜索、阅读网页。每次最多 3 次工具调用、4 轮模型请求；中转站可能计费。").font(.caption2).foregroundStyle(.secondary)
                 Toggle("流式回复", isOn: $draft.streamReplies)
-                Picker("上下文上限", selection: $draft.contextCharacters) {
-                    ForEach(RelayConfig.contextOptions, id: \.self) { count in
-                        Text("\(count / 1000) 千字符").tag(count)
-                    }
+                Text("上下文上限 · \(draft.contextLimit / 1000) 千字符").font(.caption2)
+                HStack {
+                    Button {
+                        if let smaller = RelayConfig.contextOptions.last(where: { $0 < draft.contextCharacters }) {
+                            draft.contextCharacters = smaller
+                        }
+                    } label: { Image(systemName: "minus") }
+                    .disabled(draft.contextCharacters <= (RelayConfig.contextOptions.first ?? 20_000))
+                    .accessibilityLabel("减少上下文")
+                    Spacer()
+                    Button {
+                        if let larger = RelayConfig.contextOptions.first(where: { $0 > draft.contextCharacters }) {
+                            draft.contextCharacters = larger
+                        }
+                    } label: { Image(systemName: "plus") }
+                    .disabled(draft.contextCharacters >= (RelayConfig.contextOptions.last ?? 1_000_000))
+                    .accessibilityLabel("增加上下文")
                 }
+                .frame(minHeight: 36)
+                .fixedSize(horizontal: false, vertical: true)
                 Text("长期记忆：\(draft.personalMemory.count) 字符（在 iPhone 编辑后同步）").font(.caption2).foregroundStyle(.secondary)
                 Text("输出上限：\(draft.maxTokens)").font(.caption2)
                 Button("安全保存") {
