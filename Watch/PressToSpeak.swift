@@ -7,7 +7,19 @@ import WatchConnectivity
 final class PressToSpeak: ObservableObject {
     enum Phase: Equatable { case idle, recording, ready, processing }
     @Published private(set) var phase: Phase = .idle
-    @Published private(set) var message = ""
+    @Published private(set) var message = "" {
+        didSet {
+            messageExpiry?.cancel()
+            guard !message.isEmpty else { return }
+            messageExpiry = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                guard !Task.isCancelled else { return }
+                self?.message = ""
+            }
+        }
+    }
+    private var messageExpiry: Task<Void, Never>?
+    func dismissMessage() { message = "" }
     private var generation = UUID()
     private var recorder: AVAudioRecorder?
     private var file: URL?

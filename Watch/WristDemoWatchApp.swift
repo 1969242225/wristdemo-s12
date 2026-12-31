@@ -4,8 +4,10 @@ import WatchKit
 import AVFoundation
 
 @main
+@MainActor
 struct WristDemoWatchApp: App {
     @StateObject private var settings = DeviceSettings()
+    init() { ReplyCompletionAlert.install() }
     var body: some Scene {
         WindowGroup { WatchChatView().environmentObject(settings) }
     }
@@ -16,7 +18,19 @@ final class ChatStore: ObservableObject {
     @Published private(set) var turns: [ChatTurn] = []
     @Published private(set) var busy = false
     @Published private(set) var agentMutationBusy = false
-    @Published var error = ""
+    @Published var error = "" {
+        didSet {
+            errorExpiry?.cancel()
+            guard !error.isEmpty else { return }
+            errorExpiry = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 6_000_000_000)
+                guard !Task.isCancelled else { return }
+                self?.error = ""
+            }
+        }
+    }
+    @Published private(set) var requestFailed = false
+    private var errorExpiry: Task<Void, Never>?
     @Published var proposal: ReminderProposal?
     @Published var agentProposal: AgentTaskProposal?
     private var pendingAgent: AgentClient?
@@ -94,6 +108,7 @@ final class ChatStore: ObservableObject {
         task?.cancel()
         task = nil
         busy = false
+        requestFailed = false
         liveText = ""
         stopSpeech()
     }
@@ -112,7 +127,13 @@ final class ChatStore: ObservableObject {
         let config = settings.config
         let key = settings.key
         let agent = settings.agentConfig.useTools ? settings.agentClient : nil
-        do { try config.validate(key: key) } catch { self.error = error.localizedDescription; return }
+        requestFailed = false
+        do { try config.validate(key: key) } catch {
+            requestFailed = true
+            self.error = error.localizedDescription
+            return
+        }
+        Task { await ReplyCompletionAlert.preparePermission() }
         let snapshot = turns
         let readContinuously = continuousVoice
         voiceBuffer = VoiceSentenceBuffer()
@@ -143,7 +164,8 @@ final class ChatStore: ObservableObject {
                 agentProposal = reply.agentTask
                 pendingAgent = reply.agentTask == nil ? nil : agent
                 persist()
-                WKInterfaceDevice.current().play(.success)
+                await ReplyCompletionAlert.replyArrived(id: token)
+                guard generation == token, !Task.isCancelled else { return }
                 if readContinuously {
                     if continuousVoice {
                         for segment in voiceBuffer.consume(reply.text, final: true) { enqueueSpeech(segment) }
@@ -152,7 +174,8 @@ final class ChatStore: ObservableObject {
             } catch is CancellationError {
                 // User cancelled. Nothing is retried automatically.
             } catch {
-                guard generation == token else { return }
+                guard generation == token, !Task.isCancelled else { return }
+                requestFailed = true
                 if let err = error as? RelayError { self.error = err.localizedDescription }
                 else if let network = error as? URLError {
                     switch network.code {
@@ -331,10 +354,10 @@ struct WatchChatView: View {
                                 }
                             }
                             if !chat.error.isEmpty {
-                                Text(chat.error).font(.caption2).foregroundStyle(.orange)
-                                if chat.turns.last?.role == "user" {
-                                    Button("重试（可能计费）") { chat.retry(settings: settings) }.font(.caption2).disabled(chat.busy)
-                                }
+                                DismissibleHint(text: chat.error) { chat.error = "" }
+                            }
+                            if chat.requestFailed && chat.turns.last?.role == "user" {
+                                Button("↻ 重试（可能计费）") { chat.retry(settings: settings) }.font(.caption2).disabled(chat.busy)
                             }
                             if let proposal = chat.proposal {
                                 VStack(alignment: .leading, spacing: 5) {
@@ -362,7 +385,7 @@ struct WatchChatView: View {
                                 .padding(.leading, 9)
                                 .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
                                 .contentShape(Rectangle())
-                            }, onSubmit: { text in chat.autoRead = false; chat.send(text, settings: settings) })
+                            }, onSubmit: { text in press.dismissMessage(); chat.autoRead = false; chat.send(text, settings: settings) })
                             .buttonStyle(.plain)
                             .accessibilityLabel("输入或听写消息")
                             .disabled(chat.busy || press.phase != .idle)
@@ -547,6 +570,25 @@ private struct PressSpeechButton: View {
     }
 }
 
+private struct DismissibleHint: View {
+    let text: String
+    let dismiss: () -> Void
+    var body: some View {
+        HStack(alignment: .top, spacing: 4) {
+            Text(text)
+                .font(.caption2)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button(action: dismiss) {
+                Image(systemName: "xmark.circle")
+                    .font(.caption2)
+                    .frame(minWidth: 23, minHeight: 23)
+                    .accessibilityLabel("关闭提示")
+            }.buttonStyle(.plain)
+        }.foregroundStyle(.orange)
+    }
+}
+
 private struct PressSpeechStatus: View {
     @ObservedObject var press: PressToSpeak
 
@@ -562,8 +604,7 @@ private struct PressSpeechStatus: View {
                 Button("取消") { press.cancel() }.font(.caption2).buttonStyle(.borderless)
             }
         } else if !press.message.isEmpty {
-            Text(press.message).font(.caption2).foregroundStyle(.orange)
-                .fixedSize(horizontal: false, vertical: true)
+            DismissibleHint(text: press.message) { press.dismissMessage() }
         }
     }
 }
@@ -652,7 +693,7 @@ private struct LiveVoiceView: View {
         guard running else { return }
         if waitingForReply {
             if chat.busy || playing { quietSince = nil; return }
-            if !chat.error.isEmpty || chat.proposal != nil || chat.agentProposal != nil {
+            if chat.requestFailed || !chat.error.isEmpty || chat.proposal != nil || chat.agentProposal != nil {
                 pause(cancelRequest: false)
                 return
             }
@@ -722,13 +763,18 @@ private struct LiveVoiceView: View {
                             .font(.caption2).foregroundStyle(.secondary)
                     }
                     if !capture.message.isEmpty {
-                        Text(capture.message).font(.caption2).foregroundStyle(.orange)
+                        DismissibleHint(text: capture.message) { capture.dismissMessage() }
                     }
                     if !chat.error.isEmpty {
-                        Text(chat.error).font(.caption2).foregroundStyle(.orange)
+                        DismissibleHint(text: chat.error) { chat.error = "" }
+                    }
+                    if chat.requestFailed && chat.turns.last?.role == "user" {
+                        Button("↻ 重试（可能计费）") {
+                            chat.retry(settings: settings)
+                        }.font(.caption2).disabled(chat.busy)
                     }
                     if !status.isEmpty {
-                        Text(status).font(.caption2).foregroundStyle(.orange)
+                        DismissibleHint(text: status) { status = "" }
                     }
                     if let proposal = chat.proposal {
                         Text("确认提醒：\(proposal.title)").font(.caption)
@@ -764,8 +810,16 @@ private struct LiveVoiceView: View {
                 tick()
             }
         }
-        .onChange(of: scenePhase) { _, phase in if phase != .active { pause() } }
-        .onDisappear { pause() }
+        // Lowering the wrist pauses capture/playback, but never cancels an already
+        // submitted model request. The system may suspend networking separately.
+        .onChange(of: scenePhase) { _, phase in if phase != .active { pause(cancelRequest: false) } }
+        .onDisappear { pause(cancelRequest: false) }
+        .task(id: status) {
+            guard !status.isEmpty else { return }
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            guard !Task.isCancelled else { return }
+            status = ""
+        }
     }
 }
 
@@ -795,6 +849,7 @@ private struct QuickInputView: View {
         let message = text
         text = ""
         focused = false
+        press.dismissMessage()
         chat.stopSpeech()
         chat.send(message, settings: settings)
         if !isVoice { dismiss() }
@@ -826,10 +881,10 @@ private struct QuickInputView: View {
                     if !chat.agentMutationBusy { Button("停止请求") { chat.stop() }.font(.caption) }
                 }
                 if !chat.error.isEmpty {
-                    Text(chat.error).font(.caption2).foregroundStyle(.orange)
-                    if chat.turns.last?.role == "user" && !chat.busy {
-                        Button("重试（可能计费）") { chat.retry(settings: settings) }.font(.caption2)
-                    }
+                    DismissibleHint(text: chat.error) { chat.error = "" }
+                }
+                if chat.requestFailed && chat.turns.last?.role == "user" && !chat.busy {
+                    Button("↻ 重试（可能计费）") { chat.retry(settings: settings) }.font(.caption2)
                 }
                 TextField("开始听写 / 输入", text: $text)
                     .focused($focused)
@@ -870,6 +925,7 @@ struct WatchSettingsView: View {
     @State private var newKey = ""
     @State private var message = ""
     @State private var showWipe = false
+    @AppStorage("watch-reply-alerts-v1") private var replyAlerts = true
     @AppStorage("watch-chat-font-size") private var chatFontSize = 14.0
     @AppStorage("watch-chat-immersive-layout") private var immersiveLayout = true
 
@@ -906,6 +962,11 @@ struct WatchSettingsView: View {
                 Toggle("全网搜索工具", isOn: $draft.webAgentSearch)
                 Text("实时查询通过星语云端搜索、阅读网页。每次最多 3 次工具调用、4 轮模型请求；中转站可能计费。").font(.caption2).foregroundStyle(.secondary)
                 Toggle("流式回复", isOn: $draft.streamReplies)
+                Toggle("回复完成提醒", isOn: $replyAlerts)
+                    .onChange(of: replyAlerts) { _, enabled in
+                        if enabled { Task { await ReplyCompletionAlert.preparePermission() } }
+                    }
+                Text("亮屏轻震；息屏收到回复时显示系统通知。首次需授权通知，后台运行受系统限制。").font(.caption2).foregroundStyle(.secondary)
                 Text("上下文上限 · \(draft.contextLimit / 1000) 千字符").font(.caption2)
                 HStack {
                     Button {
