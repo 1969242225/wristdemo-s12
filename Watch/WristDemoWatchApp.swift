@@ -224,6 +224,8 @@ struct WatchChatView: View {
     @State private var showBackup = false
     @State private var inputMode: InputMode?
     @AppStorage("watch-chat-font-size") private var chatFontSize = 14.0
+    @AppStorage("watch-chat-immersive-layout") private var immersiveLayout = true
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ScaledMetric(relativeTo: .body) private var chatTextScale: CGFloat = 1
     private var messageFont: Font { .system(size: CGFloat(chatFontSize) * chatTextScale) }
 
@@ -239,10 +241,19 @@ struct WatchChatView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        // This is a root chat screen, not a pushed navigation destination.
+        // The sheets that need navigation own their own NavigationStack.
+        GeometryReader { geometry in
+            // Reclaim only a bounded portion of the reported safe-area insets.
+            // Keep the system time and rounded corners clear; never extend horizontally.
+            // Small screens and large accessibility text retain the system-safe layout.
+            let compact = immersiveLayout && !dynamicTypeSize.isAccessibilitySize
+                && geometry.size.width >= 170 && geometry.size.height >= 120
+            let topGain: CGFloat = compact ? min(12, max(0, geometry.safeAreaInsets.top - 34)) : 0
+            let bottomGain: CGFloat = compact ? min(20, max(0, geometry.safeAreaInsets.bottom - 14)) : 0
             ScrollViewReader { proxy in
                 VStack(spacing: 3) {
-                    // Option A: keep the brand and both destinations in one slim row.
+                    // Keep the brand and both destinations in one slim row.
                     HStack(spacing: 3) {
                         OrbitMark().frame(width: 15, height: 15)
                         Text("星语").font(.caption2.weight(.semibold))
@@ -263,7 +274,7 @@ struct WatchChatView: View {
                                 .accessibilityLabel("更多")
                         }
                         .buttonStyle(.plain).foregroundStyle(.secondary)
-                    }.padding(.horizontal, 3)
+                    }.padding(.horizontal, topGain > 0 ? 5 : 3)
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 6) {
                             if !settings.hasKey {
@@ -362,9 +373,11 @@ struct WatchChatView: View {
                                 onTap: { inputMode = .voice })
                         }
                         .background(StarTheme.panel, in: Capsule())
-                        .padding(.horizontal, 2)
+                        // Widen the corner margin as the capsule moves lower.
+                        .padding(.horizontal, bottomGain > 0 ? 6 : 2)
                     }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(StarTheme.ink)
                 .onAppear { proxy.scrollTo("bottom", anchor: .bottom) }
                 .onDisappear { press.cancel() }
@@ -374,6 +387,12 @@ struct WatchChatView: View {
                 .onChange(of: chat.busy) { _, _ in withAnimation { proxy.scrollTo("bottom", anchor: .bottom) } }
                 .onChange(of: settings.revision) { _, _ in press.cancel(); chat.clear() }
             }
+            // Expand the scroll viewport, rather than merely translating the controls.
+            // GeometryReader aligns the proposed frame at its top leading edge.
+            .frame(width: geometry.size.width,
+                   height: max(0, geometry.size.height + topGain + bottomGain),
+                   alignment: .top)
+            .offset(y: -topGain)
             .confirmationDialog("更多", isPresented: $showMore) {
                 Button("任务与收件箱") { showAgent = true }
                 Button("连接设置") { showSettings = true }
@@ -434,6 +453,7 @@ struct WatchChatView: View {
                 Button("新对话", role: .destructive) { chat.clear() }
             }
         }
+        .background(StarTheme.ink.ignoresSafeArea())
     }
 }
 
@@ -851,6 +871,7 @@ struct WatchSettingsView: View {
     @State private var message = ""
     @State private var showWipe = false
     @AppStorage("watch-chat-font-size") private var chatFontSize = 14.0
+    @AppStorage("watch-chat-immersive-layout") private var immersiveLayout = true
 
     var body: some View {
         ScrollView {
@@ -862,6 +883,8 @@ struct WatchSettingsView: View {
                     Text("标准 15").tag(15.0)
                     Text("较大 17").tag(17.0)
                 }
+                Toggle("沉浸式布局", isOn: $immersiveLayout)
+                Text("减少上下留白；若圆角裁切或时间重叠，可关闭。").font(.caption2).foregroundStyle(.secondary)
                 Text("Base URL").font(.caption2)
                 TextField("HTTPS 地址", text: $draft.baseURL)
                 Text("模型 ID").font(.caption2)
