@@ -16,7 +16,7 @@ struct AgentSettingsView: View {
                 TextField("HTTPS 服务端地址", text: $draft.baseURL)
                 SecureField(settings.hasAgentToken ? "留空保留令牌" : "访问令牌", text: $token)
                 Toggle("允许 AI 调用云端工具", isOn: $draft.useTools)
-                Text("开启后，AI 可以查询配置的 RSS 和任务，并提出每日任务建议。查询结果会发给你配置的聊天模型；实际创建需确认，不会自动执行模型提出的操作。").font(.caption2).foregroundStyle(.secondary)
+                Text("开启后，AI 可以查询云端任务、提出每日任务建议。任务按配置使用 RSS；即时全网搜索需开启连接设置中的全网搜索工具。实际创建需确认。").font(.caption2).foregroundStyle(.secondary)
                 Button("保存") { save(sync: false) }.tint(StarTheme.accent).disabled(busy)
                 #if os(iOS)
                 Button("保存并同步手表") { save(sync: true) }.tint(StarTheme.accent).disabled(busy)
@@ -58,7 +58,7 @@ struct AgentSettingsView: View {
             defer { busy = false }
             do {
                 let x = try await client.status()
-                status = "✓ 已连接 · 定时器\(x.schedulerEnabled ? "开启" : "关闭") · RSS \(x.sources) 个 · 模型\(x.modelConfigured ? "已配置" : "未配置")"
+                status = "✓ 已连接 · 定时器\(x.schedulerEnabled ? "开启" : "关闭") · RSS \(x.sources) 个 · 模型\(x.modelConfigured ? "已配置" : "未配置") · 搜索\(x.webSearchConfigured == true ? "已配置" : "未配置")"
             } catch { status = error.localizedDescription }
         }
     }
