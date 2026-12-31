@@ -16,6 +16,7 @@ struct PhoneHomeView: View {
     @State private var confirmDeleteBackup = false
     @State private var showAgent = false
     @State private var showAgentSettings = false
+    @State private var speechStatus = ""
 
     var body: some View {
         NavigationStack {
@@ -82,12 +83,16 @@ struct PhoneHomeView: View {
                 } footer: {
                     Text("API Key 存在设备系统钥匙串中，不写入源码、日志或 iCloud。请求正文会直接发送给你配置的 HTTPS 服务；不要输入公司机密、密码或个人敏感信息。服务商可能计费。")
                 }
-                Section("长按语音") {
+                Section("本机语音识别") {
                     Button("开启 iPhone 本机语音识别") {
-                        PhoneSpeechBridge.shared.enable { settings.status = $0 }
+                        PhoneSpeechBridge.shared.enable { speechStatus = $0 }
                     }
-                    Text("手表长按录音，松手后发给已配对 iPhone 本机识别。音频不发送给中转站，最长 18 秒；识别不可用时改用系统听写。").font(.footnote).foregroundStyle(.secondary)
-                    Button("停用长按语音识别") { UserDefaults.standard.set(false, forKey: "press-speech-local-enabled"); settings.status = "已停用长按语音识别。" }
+                    Text("手表轻点麦克风进入连续语音，按住则松手发送。连续模式检测停顿后自动转为文字并发送，回复后再次收听。首次需授权手表麦克风；每段最长 18 秒，音频只发送到已配对 iPhone 本机识别。").font(.footnote).foregroundStyle(.secondary)
+                    Text(speechStatus.isEmpty
+                        ? (UserDefaults.standard.bool(forKey: "press-speech-local-enabled") ? "本机语音识别已开启" : "尚未开启本机语音识别")
+                        : speechStatus)
+                        .font(.footnote).foregroundStyle(.secondary)
+                    Button("停用本机语音识别") { UserDefaults.standard.set(false, forKey: "press-speech-local-enabled"); speechStatus = "已停用本机语音识别。" }
                 }
                 Section("星语免费云端") {
                     Button { showAgentSettings = true } label: { Label("服务端连接 / 同步", systemImage: "cloud") }
