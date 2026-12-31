@@ -35,7 +35,7 @@ private enum Shortcut: String {
         switch self {
         case .chat: return "打开星语"
         case .dictate: return "说话转文字"
-        case .voice: return "听写并朗读回复"
+        case .voice: return "进入连续语音对话"
         }
     }
     var destination: URL { URL(string: "wristai://\(rawValue)")! }
