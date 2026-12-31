@@ -26,7 +26,7 @@ jobs:
         run: python3 -m unittest discover -s tests -v
       - name: Test RelayCore with mock data
         run: |
-          swiftc -swift-version 5 Shared/RelayCore.swift Shared/AgentCore.swift Shared/HistoryBackup.swift tests/swift/RelayCoreTests.swift -o /tmp/wrist-relay-tests
+          swiftc -swift-version 5 Shared/RelayCore.swift Shared/AgentCore.swift Shared/HistoryBackup.swift Watch/PressSpeechPolicy.swift Watch/VoiceConversationPolicy.swift tests/swift/RelayCoreTests.swift -o /tmp/wrist-relay-tests
           /tmp/wrist-relay-tests
       - name: Build and validate device IPA
         run: bash scripts/build_ipa.sh
