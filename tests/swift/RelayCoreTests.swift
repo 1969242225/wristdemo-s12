@@ -9,6 +9,39 @@ struct RelayCoreTests {
         func check(_ condition: @autoclosure () -> Bool, _ message: String) {
             if !condition() { fatalError(message) }
         }
+        // Accidental taps must not send model requests; valid voice releases can.
+        check(!PressSpeechPolicy.canSubmit(duration: 0), "zero duration accepted")
+        check(!PressSpeechPolicy.canSubmit(duration: 0.24), "accidental tap accepted")
+        check(PressSpeechPolicy.canSubmit(duration: 0.25), "minimum hold rejected")
+        check(PressSpeechPolicy.canSubmit(duration: 18), "max-duration hold rejected")
+        check(!PressSpeechPolicy.canSubmit(duration: .nan), "invalid duration accepted")
+        check(!PressSpeechPolicy.canTransfer(byteCount: 0), "empty recording accepted")
+        check(PressSpeechPolicy.canTransfer(byteCount: 48_000), "valid recording rejected")
+        check(!PressSpeechPolicy.canTransfer(byteCount: 48_001), "oversized recording accepted")
+        check(PressSpeechPolicy.normalizedTranscript("  \n  ") == nil, "blank transcript sent")
+        check(PressSpeechPolicy.normalizedTranscript("  你好，星语  ") == "你好，星语", "transcript normalization failed")
+        // No model request for silence or one brief impulse; end only on a spoken turn.
+        var silence = VoiceActivityGate()
+        check(silence.observe(power: -90, elapsed: 0.08) == .listening, "silence started voice")
+        check(silence.observe(power: -20, elapsed: 0.16) == .listening, "click ended turn")
+        check(silence.observe(power: -90, elapsed: 0.24) == .listening && !silence.heardSpeech, "click counted as speech")
+        check(silence.observe(power: -90, elapsed: 12) == .noSpeech, "idle capture not paused")
+        var voice = VoiceActivityGate()
+        _ = voice.observe(power: -28, elapsed: 0.08)
+        _ = voice.observe(power: -29, elapsed: 0.16)
+        check(voice.observe(power: -30, elapsed: 0.24) == .listening && voice.heardSpeech, "speech not detected")
+        check(voice.observe(power: -90, elapsed: 0.8) == .listening, "short pause ended speech")
+        check(voice.observe(power: -90, elapsed: 1.10) == .utteranceEnded, "utterance did not stop after silence")
+        var speech = VoiceSentenceBuffer()
+        check(speech.consume("  你好") == [], "unfinished phrase spoken prematurely")
+        check(speech.consume("  你好！我是") == ["你好！"], "first sentence mismatch")
+        check(speech.consume("  你好！我是星语。") == ["我是星语。"], "second sentence duplicate or missing")
+        check(speech.consume("你好！我是星语。", final: true) == [], "final repeated spoken text")
+        var nonstream = VoiceSentenceBuffer()
+        check(nonstream.consume("回答内容", final: true) == ["回答内容"], "nonstream reply not spoken")
+        var limited = VoiceSentenceBuffer()
+        let segments = limited.consume(String(repeating: "字", count: 2000), final: true)
+        check(segments.joined().count == 1500, "speech cap ignored")
         var config = RelayConfig()
         for base in ["https://example.test", "https://example.test/", "https://example.test/v1", "https://example.test/v1/messages"] {
             config.baseURL = base
