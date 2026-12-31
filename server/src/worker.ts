@@ -6,7 +6,7 @@ interface Statement {
   run():Promise<Result<unknown>>;
 }
 interface DB {prepare(sql:string):Statement;batch(stmts:Statement[]):Promise<unknown[]>;}
-interface Env {DB:DB;AGENT_TOKEN?:string;RSS_FEEDS?:string;MODEL_URL?:string;MODEL_NAME?:string;MODEL_KEY?:string;SCHEDULE_ENABLED?:string}
+interface Env {DB:DB;AGENT_TOKEN?:string;RSS_FEEDS?:string;MODEL_URL?:string;MODEL_NAME?:string;MODEL_KEY?:string;SCHEDULE_ENABLED?:string;TAVILY_API_KEY?:string}
 interface Task {id:string;title:string;query:string;local_time:string;zone:string;enabled:number;use_model:number;next_run:number;run_id:string|null;lease_until:number|null;last_status:string}
 interface Article {title:string;url:string;published:string;excerpt:string}
 interface SearchResult {articles:Article[];failedSources:number;configuredSources:number}
@@ -71,6 +71,42 @@ export async function search(env:Env,q:string,fetcher:typeof fetch=fetch):Promis
  }
  return {articles:[...found.values()],failedSources:failed,configuredSources:urls.length};
 }
+// Only send public HTTPS URLs to the fixed search provider. Never fetch a model-chosen host directly.
+export function publicWebURL(value:string):string {
+ if(value.length>1000)throw new ApiError(400,"invalid public URL");
+ let u:URL;try{u=https(value)}catch{throw new ApiError(400,"invalid public URL");}
+ const h=u.hostname.toLowerCase().replace(/\.$/,"");
+ if(u.port||!h.includes(".")||h.includes(":")||/^[0-9.]+$/.test(h)||/(^|\.)(localhost|local|internal|lan|home|onion|test|invalid|example)$/.test(h))throw new ApiError(400,"public web URL required");
+ return u.href;
+}
+interface WebItem {title:string;url:string;published:string;excerpt:string}
+interface WebResponse {provider:string;items:WebItem[]}
+function webString(x:unknown,max:number){return typeof x==="string"?x.trim().slice(0,max):"";}
+function fullWebText(x:unknown){return typeof x==="string"?x:"";}
+async function tavily(env:Env,endpoint:"search"|"extract",body:unknown,fetcher:typeof fetch){
+ if(!env.TAVILY_API_KEY)throw new ApiError(503,"web search not configured");
+ let response:Response;
+ try {
+  response=await fetcher("https://api.tavily.com/"+endpoint,{method:"POST",redirect:"error",signal:AbortSignal.timeout(25_000),headers:{"Content-Type":"application/json",Authorization:"Bearer "+env.TAVILY_API_KEY},body:JSON.stringify(body)});
+ }catch{throw new ApiError(502,"web provider unavailable")}
+ if(response.status===429||response.status===432||response.status===433)throw new ApiError(429,"web search free quota or rate limit reached");
+ if(!response.ok)throw new ApiError(502,"web provider rejected request");
+ try{const result=JSON.parse(await limitedText(response.body,2_000_000));if(!Array.isArray(result.results))throw Error("invalid results");return result.results as Record<string,unknown>[];}catch(e){if(e instanceof Error && e.message==="response too large")throw new ApiError(413,"web response exceeds safe transport size; no content truncated");throw new ApiError(502,"invalid web provider response");}
+}
+export async function webSearch(env:Env,query:unknown,range:unknown,fetcher:typeof fetch=fetch):Promise<WebResponse>{
+ if(typeof query!=="string"||!query.trim()||query.length>240||!["","day","week","month"].includes(range as string))throw new ApiError(400,"invalid search query");
+ const raw=await tavily(env,"search",{query:query.trim(),search_depth:"basic",max_results:5,include_answer:false,include_raw_content:false,include_published_date:true,...(range?{time_range:range}:{} )},fetcher);
+ const items:WebItem[]=[];
+ for(const item of raw.slice(0,5)){try{const url=publicWebURL(webString(item.url,1000)),title=webString(item.title,240),excerpt=fullWebText(item.content);if(title&&excerpt&&!items.some(x=>x.url===url))items.push({title,url,published:webString(item.published_date,100),excerpt})}catch{}}
+ return {provider:"tavily",items};
+}
+export async function webFetch(env:Env,url:unknown,fetcher:typeof fetch=fetch):Promise<WebResponse>{
+ if(typeof url!=="string")throw new ApiError(400,"invalid public URL");const requested=publicWebURL(url);
+ const raw=await tavily(env,"extract",{urls:[requested],extract_depth:"basic",format:"text"},fetcher);
+ const items:WebItem[]=[];
+ for(const item of raw.slice(0,1)){try{const resultURL=publicWebURL(webString(item.url,1000)),excerpt=fullWebText(item.raw_content);if(resultURL===requested&&excerpt)items.push({title:webString(item.title,240)||new URL(resultURL).hostname,url:resultURL,published:"",excerpt})}catch{}}
+ return {provider:"tavily",items};
+}
 function digest(r:SearchResult){
  const head="来源："+r.configuredSources+"；失败："+r.failedSources;
  if(!r.articles.length)return head+"\n暂无匹配资料，不能生成真实新闻。";
@@ -113,17 +149,19 @@ function validate(req:unknown,env:Env){
 }
 async function readRequest(req:Request){if(!req.headers.get("content-type")?.includes("application/json"))throw new ApiError(415,"JSON required");try{return JSON.parse(await limitedText(req.body,4096))}catch{throw new ApiError(400,"invalid request")}}
 async function getTask(env:Env,id:string){return env.DB.prepare("SELECT * FROM tasks WHERE id=?").bind(id).first<Task>()}
-export async function route(req:Request,env:Env):Promise<Response>{
+export async function route(req:Request,env:Env,fetcher:typeof fetch=fetch):Promise<Response>{
  if(!env.AGENT_TOKEN||env.AGENT_TOKEN.length<32)return json({error:"not configured"},503);
  if(!authorized(req,env))return json({error:"unauthorized"},401);
  try{
   const u=new URL(req.url),path=u.pathname,method=req.method;
-  if(method==="GET"&&path==="/api/v1/status")return json({status:"ok",modelConfigured:configured(env),schedulerEnabled:env.SCHEDULE_ENABLED==="true",sources:sources(env).length,tools:["get_time","search_feeds","list_tasks","create_task","update_task","delete_task","list_inbox","mark_read"]});
+  if(method==="GET"&&path==="/api/v1/status")return json({status:"ok",modelConfigured:configured(env),schedulerEnabled:env.SCHEDULE_ENABLED==="true",sources:sources(env).length,webSearchConfigured:Boolean(env.TAVILY_API_KEY),tools:[...(env.TAVILY_API_KEY?["web_search","web_fetch"]:[]),"get_time","search_feeds","list_tasks","create_task","update_task","delete_task","list_inbox","mark_read"]});
   if(method==="GET"&&path==="/api/v1/tools/time"){
    const z=u.searchParams.get("zone")??"Asia/Shanghai";if(!Object.hasOwn(ZONES,z))throw new ApiError(400,"unsupported zone");
    return json({time:new Date(Date.now()+ZONES[z]!*60_000).toISOString().replace("Z",""),zone:z,epochMs:Date.now()});
   }
   if(method==="GET"&&path==="/api/v1/tools/search"){const q=u.searchParams.get("q")??"";if(q.length>240)throw new ApiError(400,"query too long");return json(await search(env,q));}
+  if(method==="POST"&&path==="/api/v1/tools/web-search"){const x=await readRequest(req);return json(await webSearch(env,x?.query,x?.range??"",fetcher));}
+  if(method==="POST"&&path==="/api/v1/tools/web-fetch"){const x=await readRequest(req);return json(await webFetch(env,x?.url,fetcher));}
   if(path==="/api/v1/tasks"){
    if(method==="GET")return json((await env.DB.prepare("SELECT * FROM tasks ORDER BY title,id LIMIT 30").all<Task>()).results.map(publicTask));
    if(method==="POST"){
@@ -149,6 +187,6 @@ export async function route(req:Request,env:Env):Promise<Response>{
  }catch(e){if(e instanceof ApiError)return json({error:e.message},e.status);return json({error:"server error"},500);}
 }
 export default {
- fetch:route,
+ fetch(request:Request,env:Env){return route(request,env);},
  async scheduled(_controller:unknown,env:Env,_ctx:unknown){if(env.SCHEDULE_ENABLED==="true"&&env.AGENT_TOKEN&&env.AGENT_TOKEN.length>=32)await tick(env);}
 };
