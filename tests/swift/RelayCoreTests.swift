@@ -145,8 +145,21 @@ struct RelayCoreTests {
         do { try agentConfig.validate(token: "short"); fatalError("accepted short agent token") } catch AgentError.invalidToken {}
         let agentToolsRequest = try RelayRequestBuilder.make(config: config, key: key, messages: [], enableTools: false, enableAgent: true)
         let agentToolsBody = try JSONSerialization.jsonObject(with: agentToolsRequest.httpBody!) as! [String: Any]
-        check((agentToolsBody["tools"] as? [[String: Any]])?.count == 3, "cloud tool schemas absent")
+        check((agentToolsBody["tools"] as? [[String: Any]])?.count == 2, "cloud task tool schemas absent")
         check(!String(data: agentToolsRequest.httpBody!, encoding: .utf8)!.contains(token), "agent auth leaked to model payload")
+        check(!upgraded.webAgentSearch, "legacy account enabled unapproved web search")
+        check(WebSearchIntent.matches("今日新闻"), "news request not recognized")
+        check(WebSearchIntent.matches("请联网查一下最新政策"), "explicit search not recognized")
+        check(!WebSearchIntent.matches("每天9点发今日新闻"), "scheduled task must not be intercepted")
+        check(!WebSearchIntent.matches("你好"), "ordinary chat intercepted")
+        let webRequest = try RelayRequestBuilder.make(config: config, key: key, messages: [], enableTools: true, enableAgent: true, webTools: true, webSession: true)
+        let webBody = try JSONSerialization.jsonObject(with: webRequest.httpBody!) as! [String: Any]
+        let webTools = webBody["tools"] as! [[String: Any]]
+        check(webTools.count == 2 && webTools[0]["name"] as? String == "web_search" && webTools[1]["name"] as? String == "web_fetch", "web tool declaration or separation failed")
+        check(webTools[0]["input_schema"] != nil, "client function tool schema omitted")
+        let webFixture = Data(#"{"provider":"tavily","items":[{"title":"测试新闻","url":"https://example.org/news","published":"2026-12-31","excerpt":"网页正文"}]}"#.utf8)
+        let webResult = try JSONDecoder().decode(AgentWebResult.self, from: webFixture)
+        check(webResult.items.count == 1 && webResult.modelSummary.contains("不可信") && webResult.modelSummary.contains("网页正文"), "web evidence decoding failed")
         let taskDraft = try AgentTaskDraft(title: "  每日热点 ", query: "", localTime: "09:00", zone: "Asia/Shanghai", enabled: true, useModel: false).validated()
         check(taskDraft.title == "每日热点" && taskDraft.localTime == "09:00", "task draft normalization")
         do { _ = try AgentTaskDraft(title: "test", localTime: "24:00").validated(); fatalError("invalid time accepted") } catch AgentError.invalidTask {}
