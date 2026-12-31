@@ -8,7 +8,8 @@
     "test": "node --test test/*.test.ts",
     "check": "tsc --noEmit",
     "deploy:dry": "wrangler deploy --dry-run --outdir .dry-run",
-    "test:runtime": "node -e \"require('fs').mkdirSync('.wrangler',{recursive:true})\" && esbuild test/local-smoke-entry.ts --bundle --format=esm --platform=browser --target=es2022 --outfile=.wrangler/smoke-worker.mjs && node test/local-smoke.mjs"
+    "test:runtime": "node -e \"require('fs').mkdirSync('.wrangler',{recursive:true})\" && esbuild test/local-smoke-entry.ts --bundle --format=esm --platform=browser --target=es2022 --outfile=.wrangler/smoke-worker.mjs && node test/local-smoke.mjs",
+    "test:web-runtime": "esbuild src/worker.ts --bundle --platform=browser --format=esm --target=es2022 --outfile=.dry-run/worker.js && node test/web-runtime.mjs"
   },
   "devDependencies": {
     "wrangler": "4.177.0",

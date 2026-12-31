@@ -27,3 +27,10 @@ Cloudflare Dashboard 保持 Workers Free（不升级、不绑卡、不添加付�
 POST /tasks JSON 如 {"title":"每日热点","query":"","localTime":"09:00","zone":"Asia/Shanghai","enabled":false,"useModel":false}。只支持 Asia/Shanghai、Asia/Tokyo、UTC 三个固定时区；最多 30 个任务；模型请求仅在用户显式启用 useModel 的任务且有新闻资料时发生。
 ## 免费配额及限制
 [Workers 限制](https://developers.cloudflare.com/workers/platform/limits/)：免费每日 100000 次请求，每次活动 CPU 10ms，网络等待时间不计。每分钟 1440 次小型 Cron 检查；最多 3 个源、每源 128KB、最多 12 条结果、模型最多 1200 tokens。不能保证真实部署后的 CPU 预算一定足够，因此先测再启用；超限停用或缩小资源，不自动升级。D1 按免费额度运行，[官方价格](https://developers.cloudflare.com/d1/platform/pricing/)。并非完整浏览器、任意命令执行或全网搜索；目前只是配置源的 RSS/Atom 检索与可选摘要。不提供原生推送、自动调用任意外部工具、个人数据上传或无限长期记忆。客户端打开即可获取收件箱，后台通知需另行解决。
+
+### 全网搜索工具（与定时 RSS 分离）
+- 在 Tavily 的免费 Researcher 计划创建 API Key；禁止开启按量付费。
+- 将 Key 作为 Worker Secret `TAVILY_API_KEY` 配置，禁止写入源码、配置文件或客户端。
+- 新增认证 POST /api/v1/tools/web-search（query、可选 range=day/week/month）和 POST /api/v1/tools/web-fetch（url）。
+- 服务仅向固定 Tavily HTTPS API 发请求，每次最多返回 5 条搜索结果、抓取 1 个网址；保留服务商返回的完整摘要与正文。过大载荷返回 413，不静默截断；无自动重试。
+- 旧 RSS 路径、D1 定时任务和收件箱不变。客户端开启全网搜索工具后可在一次问题内调用最多 3 个工具、4 轮模型请求；模型调用可能消耗中转站额度。
